@@ -112,6 +112,7 @@ def test_answer_uses_authorized_versions_and_metadata_citation() -> None:
         "confidence": None,
         "page": 3,
         "section": "2.1 国内出張",
+        "revised_at": None,
         "sheet": None,
         "cell_range": None,
         "rows": None,

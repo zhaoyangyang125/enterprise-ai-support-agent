@@ -1,10 +1,12 @@
 from pathlib import Path
 import logging
+import re
 from typing import Protocol
 
 from PIL import Image
 
 from app.document_processing.excel_parser import ExcelDocumentParser
+from app.document_processing.law_article_parser import LawArticleParser
 from app.document_processing.pdf_parser import PdfDocumentParser
 from app.document_processing.toyota_manual_parser import ToyotaManualParser
 from app.schemas.document import ParsedBlock
@@ -15,6 +17,7 @@ from app.services.ocr_service import OcrProvider
 from app.services.vision_service import VisionBlockService, VisionContext, VisionProvider
 
 _LOGGER = logging.getLogger(__name__)
+_LAW_ARTICLE_FILE = re.compile(r"^[HS]\d{3}(?:-\d+)*\.pdf$", re.IGNORECASE)  # 国土交通省の条文PDFの名前 / MLIT article PDF names
 
 
 class DocumentParser(Protocol):
@@ -101,6 +104,9 @@ class DocumentParserRegistry:
         if suffix == ".pdf" and "_MM_" in path.name:
             # トヨタ取扱書(MM)は見出し階層チャンク / Toyota manuals use heading-aware chunking
             return ToyotaManualParser().parse(path)
+        if suffix == ".pdf" and _LAW_ARTICLE_FILE.match(path.name):
+            # 保安基準・細目告示の条文PDF(H032.pdf / S042.pdf)は条・項・号で分ける / article PDFs are chunked by article and paragraph
+            return LawArticleParser().parse(path)
         if suffix == ".pdf":
             return self._pdf_parser.parse(path, document_id, document_version_id)
         blocks = parser.parse(path)
