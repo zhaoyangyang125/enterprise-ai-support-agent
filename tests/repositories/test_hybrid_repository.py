@@ -183,3 +183,55 @@ def test_particles_do_not_count_as_query_terms():
     assert "の" not in terms and "は" not in terms and "天気" in terms
     # all-hiragana queries keep their terms instead of becoming empty
     assert B._content_terms(B._tokenize("おすすめ")) == B._tokenize("おすすめ")
+
+
+# ---- 重排序 / reranking ----
+
+class ReverseReranker:
+    """候補を逆順にし、score を付け直す。 / Reverses the candidates."""
+    def __init__(self):
+        self.pools = []
+
+    def rerank(self, query, chunks):
+        self.pools.append([c.chunk_id for c in chunks])
+        return [c.model_copy(update={"score": 0.5}) for c in reversed(chunks)]
+
+
+def _two_way(reranker, ids=("A", "B", "C")):
+    values = {name: chunk(name, name) for name in ids}
+    vector = FixedRepository([retrieved(values[name], 0.9 - i * 0.1) for i, name in enumerate(ids)])
+    keyword = FixedRepository([])
+    return HybridVectorRepository(vector, keyword, reranker=reranker)
+
+
+def test_reranker_reorders_but_keeps_retrieval_signals_and_limit():
+    reranker = ReverseReranker()
+    result = _two_way(reranker).search("q", frozenset({"PUBLIC-V1"}), 2)
+    assert [item.chunk_id for item in result] == ["C", "B"]
+    assert all(item.vector_score is not None for item in result)  # 証拠判定の信号は残る
+
+
+def test_reranker_only_sees_authorized_chunks():
+    secret = chunk("SECRET", "q", version="SECRET-V1")
+    public = chunk("PUBLIC", "q")
+    reranker = ReverseReranker()
+    repository = HybridVectorRepository(
+        FixedRepository([retrieved(public, 0.9), retrieved(secret, 0.8)]), FixedRepository([]), reranker=reranker)
+    repository.search("q", frozenset({"PUBLIC-V1"}), 5)
+    assert reranker.pools == []  # 候補が1件なので呼ばれない / one candidate: not called
+    two = HybridVectorRepository(
+        FixedRepository([retrieved(public, 0.9), retrieved(chunk("P2", "q"), 0.8), retrieved(secret, 0.7)]),
+        FixedRepository([]), reranker=reranker)
+    two.search("q", frozenset({"PUBLIC-V1"}), 5)
+    assert reranker.pools == [["PUBLIC", "P2"]]
+
+
+def test_rerank_failure_falls_back_to_rrf_order():
+    from app.services.rag_provider_errors import RagProviderError
+
+    class Broken:
+        def rerank(self, query, chunks):
+            raise RagProviderError("rag_provider_timeout")
+
+    result = _two_way(Broken()).search("q", frozenset({"PUBLIC-V1"}), 3)
+    assert [item.chunk_id for item in result] == ["A", "B", "C"]

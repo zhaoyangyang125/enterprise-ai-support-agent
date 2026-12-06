@@ -30,6 +30,7 @@ from app.services.embedding_service import EmbeddingProvider, HashEmbeddingProvi
 from app.services.gemini_rag_providers import GeminiAnswerGenerator, GeminiEmbeddingProvider
 from app.services.dashscope_rag_providers import (
     DashScopeEmbeddingProvider,
+    DashScopeReranker,
     QwenAnswerGenerator,
 )
 from app.services.context_expander import ContextExpander
@@ -175,7 +176,24 @@ def get_retrieval_repository(
 ) -> HybridVectorRepository:
     """组装Vector、BM25和RRF检索，不改变文档写入接口。 / Builds hybrid retrieval."""
     keyword_repository = ChromaKeywordRepository(vector_repository)
-    return HybridVectorRepository(vector_repository, keyword_repository)
+    return HybridVectorRepository(
+        vector_repository, keyword_repository, reranker=build_reranker(),
+        rerank_candidates=int(os.getenv("RAG_RERANK_CANDIDATES", "20")),
+    )
+
+
+def build_reranker() -> DashScopeReranker | None:
+    """RAG_RERANK_MODE=dashscope で重排序を有効にする(既定は off)。 / Set RAG_RERANK_MODE=dashscope to enable reranking (default off)."""
+    mode = os.getenv("RAG_RERANK_MODE", "off").strip().lower()
+    if mode == "off":
+        return None
+    if mode != "dashscope":
+        raise ValueError("RAG_RERANK_MODE must be off or dashscope")
+    return DashScopeReranker(
+        api_key=os.getenv("DASHSCOPE_API_KEY", ""),
+        model_name=os.getenv("RAG_RERANK_MODEL", "qwen3-rerank"),
+        timeout_seconds=float(os.getenv("RAG_PROVIDER_TIMEOUT_SECONDS", "30")),
+    )
 
 
 def build_context_expander(repository: ChromaVectorRepository) -> ContextExpander | None:

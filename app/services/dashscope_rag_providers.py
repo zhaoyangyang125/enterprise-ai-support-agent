@@ -253,3 +253,45 @@ class QwenAnswerGenerator:
         if not answer:
             raise RagProviderError("rag_answer_empty")
         return answer
+
+
+class DashScopeReranker:
+    """検索候補を質問との関連度で並べ替える(Cross-encoder 型のリランカー)。 / Reorders retrieval candidates by relevance to the query."""
+
+    def __init__(
+        self,
+        api_key: str,
+        model_name: str = "qwen3-rerank",
+        base_url: str = "https://dashscope.aliyuncs.com/compatible-api/v1",
+        timeout_seconds: float = 30.0,
+        transport: httpx.BaseTransport | None = None,
+    ) -> None:
+        _validate_model_name(model_name)
+        self._model_name = model_name
+        self._client = _DashScopeClient(api_key, base_url, timeout_seconds, transport)
+
+    def rerank(self, query: str, chunks: list[RetrievedChunk]) -> list[RetrievedChunk]:
+        """関連度の高い順に並べ、score を関連度(0〜1)にして返す。 / Returns chunks best-first with score = relevance in [0, 1]."""
+        if len(chunks) <= 1:
+            return chunks
+        body = self._client.post("reranks", {
+            "model": self._model_name,
+            "query": query,
+            "documents": [chunk.content for chunk in chunks],
+            "top_n": len(chunks),
+        })
+        results = body.get("results")
+        if not isinstance(results, list):
+            raise RagProviderError("rag_provider_invalid_response")
+        ranked: list[RetrievedChunk] = []
+        seen: set[int] = set()
+        for item in results:
+            index, score = item.get("index"), item.get("relevance_score")
+            if (not isinstance(index, int) or isinstance(index, bool) or not 0 <= index < len(chunks)
+                    or index in seen or not isinstance(score, (int, float)) or not math.isfinite(score)):
+                raise RagProviderError("rag_provider_invalid_response")
+            seen.add(index)
+            ranked.append(chunks[index].model_copy(update={"score": max(0.0, min(1.0, float(score)))}))
+        if len(seen) != len(chunks):
+            raise RagProviderError("rag_provider_invalid_response")
+        return sorted(ranked, key=lambda chunk: chunk.score, reverse=True)
