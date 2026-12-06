@@ -1,4 +1,5 @@
 """BM25关键词检索与RRF融合。 / BM25 keyword retrieval and RRF fusion."""
+import logging
 import math
 import re
 from collections import Counter
@@ -10,6 +11,15 @@ from app.repositories.vector_repository import (
     matches_retrieval_scope,
 )
 from app.schemas.rag import IndexedChunk, RetrievedChunk, RetrievalFilter
+from app.services.rag_provider_errors import RagProviderError
+
+_LOGGER = logging.getLogger(__name__)
+
+
+class Reranker(Protocol):
+    """候補を質問との関連度で並べ替える。 / Reorders candidates by relevance."""
+
+    def rerank(self, query: str, chunks: list[RetrievedChunk]) -> list[RetrievedChunk]: ...
 
 
 class KeywordRepository(Protocol):
@@ -298,14 +308,20 @@ class HybridVectorRepository:
         keyword_repository: KeywordRepository,
         candidate_multiplier: int = 4,
         minimum_vector_score: float = 0.15,
+        reranker: Reranker | None = None,
+        rerank_candidates: int = 20,
     ) -> None:
-        """设置候选扩大倍率和向量最低可信度。 / Configures candidate expansion."""
+        """设置候选扩大倍率和向量最低可信度;可选的重排序只改顺序,不改证据判定。 / Configures candidate expansion; an optional reranker only reorders."""
+        if rerank_candidates < 1:
+            raise ValueError("rerank_candidates must be positive")
         if candidate_multiplier < 1:
             raise ValueError("candidate_multiplier must be positive")
         self._vector = vector_repository
         self._keyword = keyword_repository
         self._candidate_multiplier = candidate_multiplier
         self._minimum_vector_score = minimum_vector_score
+        self._reranker = reranker
+        self._rerank_candidates = rerank_candidates
 
     def search(
         self,
@@ -347,4 +363,11 @@ class HybridVectorRepository:
             )
             if is_visible:
                 safe_results.append(chunk)
+        if self._reranker is not None and len(safe_results) > 1:
+            pool = safe_results[: max(limit, self._rerank_candidates)]
+            try:
+                safe_results = self._reranker.rerank(query, pool)
+            except RagProviderError as error:
+                # 失敗しても RRF の順位で回答を続ける(理由は安全なコードのみ記録)。 / Falls back to the RRF order; logs only the safe error code.
+                _LOGGER.warning("rerank_failed_fallback_to_rrf reason=%s", error)
         return safe_results[:limit]

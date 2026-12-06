@@ -239,3 +239,40 @@ def test_rag_minimum_score_comes_from_environment(monkeypatch) -> None:
     monkeypatch.setenv("RAG_MINIMUM_SCORE", "1.5")
     with pytest.raises(ValueError, match="between 0 and 1"):
         get_rag_minimum_score()
+
+
+# ---- Reranker ----
+
+def _rerank_chunks():
+    from app.schemas.rag import RetrievedChunk
+    return [RetrievedChunk(chunk_id=n, document_id="D", document_version_id="V1", content=f"text-{n}",
+                           source_name="x.pdf", score=0.1) for n in ("a", "b", "c")]
+
+
+def test_reranker_orders_by_relevance_and_sets_score() -> None:
+    from app.services.dashscope_rag_providers import DashScopeReranker
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        assert request.url.path.endswith("/reranks")
+        assert body["documents"] == ["text-a", "text-b", "text-c"] and body["query"] == "q"
+        return httpx.Response(200, json={"results": [{"index": 2, "relevance_score": 0.9},
+                                                     {"index": 0, "relevance_score": 0.2},
+                                                     {"index": 1, "relevance_score": 0.5}]})
+
+    result = DashScopeReranker("secret", transport=httpx.MockTransport(respond)).rerank("q", _rerank_chunks())
+    assert [(c.chunk_id, c.score) for c in result] == [("c", 0.9), ("b", 0.5), ("a", 0.2)]
+
+
+@pytest.mark.parametrize("results", [
+    [{"index": 5, "relevance_score": 0.9}],                       # 範囲外
+    [{"index": 0, "relevance_score": 0.9}],                       # 件数不足
+    [{"index": 0, "relevance_score": 0.9}] * 3,                   # 重複
+    [{"index": 0, "relevance_score": "x"}] * 3,                   # 型が違う
+])
+def test_reranker_rejects_malformed_responses(results) -> None:
+    from app.services.dashscope_rag_providers import DashScopeReranker
+    from app.services.rag_provider_errors import RagProviderError
+    transport = httpx.MockTransport(lambda r: httpx.Response(200, json={"results": results}))
+    with pytest.raises(RagProviderError):
+        DashScopeReranker("secret", transport=transport).rerank("q", _rerank_chunks())
