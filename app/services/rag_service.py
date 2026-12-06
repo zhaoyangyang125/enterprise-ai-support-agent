@@ -240,6 +240,7 @@ class RagService:
                 confidence=chunk.confidence,
                 page=chunk.page,
                 section=chunk.section,
+                revised_at=chunk.revised_at,
                 sheet=chunk.sheet,
                 cell_range=chunk.cell_range,
                 rows=chunk.rows,
@@ -283,4 +284,6 @@ class RagService:
             parts.append(chunk.cell_range)
         elif chunk.rows is not None:
             parts.append(f"Rows {chunk.rows}")
+        if chunk.revised_at is not None:
+            parts.append(f"{chunk.revised_at} 改正")  # 法令の改正日 / law revision date
         return " / ".join(parts)

@@ -264,6 +264,8 @@ class ChromaVectorRepository:
                     chunk_index=self._optional_int(metadata.get("chunk_index")),
                     printed_page=self._optional_int(metadata.get("printed_page")),
                     refs=self._optional_str(metadata.get("refs")),
+                    revised_at=self._optional_str(metadata.get("revised_at")),
+                    cites=self._optional_str(metadata.get("cites")),
                     sheet=self._optional_str(metadata.get("sheet")),
                     cell_range=self._optional_str(metadata.get("cell_range")),
                     rows=self._optional_str(metadata.get("rows")),
@@ -364,6 +366,26 @@ class ChromaVectorRepository:
                 chunks.append(chunk)
         return chunks
 
+    def get_chunks_by_chapter(
+        self, chapters: list[str], allowed_document_version_ids: frozenset[str]
+    ) -> list[IndexedChunk]:
+        """取指定 chapter(法令名)的授权Chunk,用于条文间的リンク。 / Authorized chunks of the given chapters (law names), for article links."""
+        if not allowed_document_version_ids:
+            return []
+        result = self._collection.get(
+            where={"$and": [{"document_version_id": {"$in": sorted(allowed_document_version_ids)}},
+                            {"chapter": {"$in": chapters}}]},
+            include=["documents", "metadatas"],
+        )
+        ids = result.get("ids") or []
+        documents = result.get("documents") or []
+        metadatas = result.get("metadatas") or []
+        return [
+            self._from_stored_values(ids[i], documents[i], metadatas[i])
+            for i in range(len(ids))
+            if documents[i] is not None and metadatas[i] is not None
+        ]
+
     def existing_chunk_ids(self) -> set[str]:
         """只读取已存在的 Chunk ID，用于断点续传。 / Lists stored chunk IDs for resumable migration."""
         return set(self._collection.get(include=[]).get("ids") or [])
@@ -409,6 +431,8 @@ class ChromaVectorRepository:
             chunk_index=cls._optional_int(metadata.get("chunk_index")),
             printed_page=cls._optional_int(metadata.get("printed_page")),
             refs=cls._optional_str(metadata.get("refs")),
+            revised_at=cls._optional_str(metadata.get("revised_at")),
+            cites=cls._optional_str(metadata.get("cites")),
             sheet=cls._optional_str(metadata.get("sheet")),
             cell_range=cls._optional_str(metadata.get("cell_range")),
             rows=cls._optional_str(metadata.get("rows")),
@@ -467,6 +491,8 @@ class ChromaVectorRepository:
             "chunk_index",
             "printed_page",
             "refs",
+            "revised_at",
+            "cites",
             "sheet",
             "cell_range",
             "rows",

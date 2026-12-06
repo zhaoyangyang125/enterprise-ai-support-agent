@@ -3,10 +3,48 @@
 只在证据判定通过之后追加,不参与证据门限。追加的片段分数低于命中片段,且数量有上限。
 Runs after the evidence gate, never affects it; extras score below the hit and are capped.
 """
+import re
+
 from app.repositories.vector_repository import ChromaVectorRepository
 from app.schemas.rag import IndexedChunk, RetrievedChunk
 
 _SUPPORT_SCORE_FACTOR = 0.5  # 追加片段分数 = 命中分数 × 此系数 / support chunks score = hit score × this
+_BODY, _NOTICE = "保安基準", "細目告示"
+_LAW_CHAPTERS = (_BODY, _NOTICE)
+_PARA_IN_SECTION = re.compile(r"第(\d+)項$")
+_CITE_PARTS = re.compile(r"^保安基準(第\d+条(?:の\d+)*)(?:第(\d+)項)?$")
+
+
+def _paragraph(chunk: IndexedChunk) -> int | None:
+    match = _PARA_IN_SECTION.search(chunk.section or "")
+    return int(match.group(1)) if match else None
+
+
+def _cites(chunk: IndexedChunk) -> list[tuple[str, int | None]]:
+    """cites を (条, 項) の組にする。 / Parses cites into (article, paragraph) pairs."""
+    pairs = []
+    for cite in (chunk.cites or "").split(","):
+        match = _CITE_PARTS.match(cite)
+        if match:
+            pairs.append((match.group(1), int(match.group(2)) if match.group(2) else None))
+    return pairs
+
+
+def _same_target(article: str, paragraph: int | None, body: IndexedChunk) -> bool:
+    """引用先(条, 項)が本文の Chunk に当たるか。項が分からない側は条だけで比べる。 / Paragraph is compared only when both sides have one."""
+    body_paragraph = _paragraph(body)
+    return body.section_no == article and (paragraph is None or body_paragraph is None or paragraph == body_paragraph)
+
+
+def linked_law_chunks(hit: IndexedChunk, law_chunks: list[IndexedChunk]) -> list[IndexedChunk]:
+    """告示 Chunk → 引用している保安基準の条・項、保安基準 Chunk → それを引用する告示 Chunk。 / Notice → cited body paragraph; body → notices citing it."""
+    if hit.chapter == _NOTICE:
+        found = [b for b in law_chunks if b.chapter == _BODY
+                 and any(_same_target(article, para, b) for article, para in _cites(hit))]
+    else:
+        found = [n for n in law_chunks if n.chapter == _NOTICE
+                 and any(_same_target(article, para, hit) for article, para in _cites(n))]
+    return sorted(found, key=lambda c: (c.document_id, c.chunk_index or 0))
 
 
 class ContextExpander:
@@ -47,6 +85,9 @@ class ContextExpander:
     def _candidates(
         self, hit: RetrievedChunk, allowed: frozenset[str]
     ) -> list[IndexedChunk]:
+        if hit.chapter in _LAW_CHAPTERS:
+            # 法令は隣の項ではなく、本文↔告示の対応先を補う。 / Laws get the linked body/notice chunks, not plain neighbors.
+            return linked_law_chunks(hit, self._repository.get_chunks_by_chapter(list(_LAW_CHAPTERS), allowed))
         neighbors = [
             n
             for n in self._repository.get_neighbors(hit, allowed, self._neighbor_window)

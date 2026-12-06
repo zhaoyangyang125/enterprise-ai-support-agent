@@ -153,6 +153,8 @@ class DocumentService:
             chunk_index=block.chunk_index,
             printed_page=block.printed_page,
             refs=block.refs,
+            revised_at=block.revised_at,
+            cites=block.cites,
             sheet=block.sheet,
             cell_range=block.cell_range,
             rows=block.rows,

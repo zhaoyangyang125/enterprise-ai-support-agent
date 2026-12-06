@@ -31,6 +31,8 @@ class ParsedBlock(BaseModel):
     chunk_index: int | None = Field(default=None, ge=0)  # 文書内の読み順 / reading order, for neighbor lookup
     printed_page: int | None = None  # 紙面に印刷されたページ番号 / printed page number (P.xx targets)
     refs: str | None = None  # 参照先の印刷ページ番号(カンマ区切り) / referenced printed pages, e.g. "41,55"
+    revised_at: str | None = None  # 条文の改正日(ISO) / revision date of a legal article, e.g. "2017-02-09"
+    cites: str | None = None  # 明示的に引用された条文(カンマ区切り) / cited articles, e.g. "保安基準第32条第2項"
     sheet: str | None = None
     cell_range: str | None = None
     rows: str | None = None

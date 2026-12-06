@@ -95,3 +95,58 @@ def test_service_drops_support_chunks_outside_authorized_versions():
                          context_expander=ContextExpander(FakeRepo([foreign], [])))
     service.answer("q", USER)
     assert [c.chunk_id for c in gen.evidence] == ["HIT"]
+
+
+# ---- 保安基準(本文) ↔ 細目告示 のリンク / body <-> notice links ----
+
+def law(chunk_id: str, chapter: str, section_no: str, paragraph: int | None = None, cites: str | None = None,
+        document_id: str = "D", index: int = 0) -> IndexedChunk:
+    section = f"{chapter} / {section_no} x" + (f" / 第{paragraph}項" if paragraph else "")
+    return IndexedChunk(chunk_id=chunk_id, document_id=document_id, document_version_id="V1", content=chunk_id,
+                        source_name="x.pdf", chunk_index=index, section_no=section_no, section=section,
+                        chapter=chapter, cites=cites)
+
+
+LAW = [
+    law("B32-4", "保安基準", "第32条", 4, document_id="H032"),
+    law("B32-5", "保安基準", "第32条", 5, document_id="H032"),
+    law("B39", "保安基準", "第39条", None, document_id="H039"),
+    law("N42-6", "細目告示", "第42条", 6, cites="保安基準第32条第5項", document_id="S042"),
+    law("N42-2", "細目告示", "第42条", 2, cites="保安基準第32条第2項", document_id="S042", index=1),
+    law("N48", "細目告示", "第48条", None, cites="保安基準第39条第1項", document_id="S048"),
+]
+
+
+class LawRepo(FakeRepo):
+    def get_chunks_by_chapter(self, chapters, allowed):
+        return [c for c in LAW if c.chapter in chapters]
+
+
+def law_hit(chunk: IndexedChunk) -> RetrievedChunk:
+    return RetrievedChunk(**chunk.model_dump(), score=0.8)
+
+
+def test_notice_hit_links_to_the_cited_body_paragraph_only():
+    extras = ContextExpander(LawRepo()).expand([law_hit(LAW[3])], ALLOWED)
+    assert [e.chunk_id for e in extras] == ["B32-5"]
+
+
+def test_body_paragraph_hit_links_to_notices_citing_that_paragraph():
+    extras = ContextExpander(LawRepo()).expand([law_hit(LAW[1])], ALLOWED)
+    assert [e.chunk_id for e in extras] == ["N42-6"]
+
+
+def test_single_chunk_article_links_to_notices_citing_any_of_its_paragraphs():
+    extras = ContextExpander(LawRepo()).expand([law_hit(LAW[2])], ALLOWED)
+    assert [e.chunk_id for e in extras] == ["N48"]
+
+
+def test_service_drops_linked_law_chunks_outside_authorized_versions():
+    class Secret(LawRepo):
+        def get_chunks_by_chapter(self, chapters, allowed):
+            return [c.model_copy(update={"document_version_id": "SECRET"}) for c in LAW if c.chapter in chapters]
+    gen = _Gen()
+    service = RagService(_Auth(ALLOWED), _Search([law_hit(LAW[3])]), gen, minimum_score=0.5,
+                         context_expander=ContextExpander(Secret()))
+    service.answer("q", USER)
+    assert [c.chunk_id for c in gen.evidence] == ["N42-6"]
