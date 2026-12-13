@@ -16,6 +16,8 @@ from app.api.leave_balance import router as leave_balance_router
 from app.api.leave_requests import router as leave_requests_router
 from app.api.documents import router as documents_router
 from app.api.image_assets import router as image_assets_router
+from app.api.request_tracing import RequestTracingMiddleware, unhandled_error_response
+from app.api.traces import router as traces_router
 from app.db.session import create_schema
 from app.services.errors import LeaveBalanceNotFoundError, LeaveRequestError
 from app.services.rag_provider_errors import RagProviderError, EmbeddingIndexMismatchError
@@ -30,6 +32,8 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
 
 
 app = FastAPI(title="Enterprise AI Support Agent", lifespan=lifespan)
+app.add_middleware(RequestTracingMiddleware)
+app.add_exception_handler(Exception, unhandled_error_response)
 app.add_exception_handler(
     LeaveBalanceNotFoundError,
     leave_balance_not_found_handler,
@@ -42,6 +46,7 @@ app.include_router(image_assets_router)
 app.include_router(leave_balance_router)
 app.include_router(leave_requests_router)
 app.include_router(chat_router)
+app.include_router(traces_router)
 
 _STATIC_DIRECTORY = Path(__file__).parent / "static"
 app.mount("/static", StaticFiles(directory=_STATIC_DIRECTORY), name="static")
