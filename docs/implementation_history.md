@@ -40,7 +40,7 @@ CurrentUser + Query
 | MRR | 0.8310 | 0.8056 |
 | Source Hit Rate | 1.0000 | 1.0000 |
 
-回答可能な21問はすべて正しいCitationを返し、回答拒否 / ACLの3ケースもすべて合格しました。一方、この実ファイルセットではHybridのHit@1がVector-onlyを上回らなかったため、小規模な結果を本番精度として誇張していません。評価方法、失敗分析、制約は [`docs/evaluation/real_corpus_evaluation_report.md`](docs/evaluation/real_corpus_evaluation_report.md) に記録しています。
+回答可能な21問はすべて正しいCitationを返し、回答拒否 / ACLの3ケースもすべて合格しました。一方、この実ファイルセットではHybridのHit@1がVector-onlyを上回らなかったため、小規模な結果を本番精度として誇張していません。評価方法、失敗分析、制約は [`docs/evaluation/real_corpus_evaluation_report.md`](evaluation/real_corpus_evaluation_report.md) に記録しています。
 
 最新の回帰テスト結果はBackend `169 passed / 3 skipped`、Frontend `4 passed / 0 failed`です。Skipには明示実行が必要なクラウドliveテストが含まれます。
 
