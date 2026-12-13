@@ -32,9 +32,7 @@ class CheckFailure(Exception):
 
 def markdown_files(root: Path) -> list[Path]:
     return [
-        root / relative
-        for relative in (COLLABORATION, PLAN, INTERFACE)
-        if (root / relative).is_file()
+        path for path in source_files(root) if path.suffix.lower() == ".md"
     ]
 
 
