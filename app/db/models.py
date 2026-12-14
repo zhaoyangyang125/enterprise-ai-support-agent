@@ -154,14 +154,14 @@ class PendingLeaveAction(Base):
 
 
 class Trace(Base):
-    """Records the outcome of one API request."""
+    """Records an HTTP request or an offline evaluation without HTTP metadata."""
 
     __tablename__ = "traces"
 
     trace_id: Mapped[str] = mapped_column(String(32), primary_key=True)
-    method: Mapped[str] = mapped_column(String(16))
-    path: Mapped[str] = mapped_column(String)
-    status_code: Mapped[int] = mapped_column(Integer)
+    method: Mapped[str | None] = mapped_column(String(16))
+    path: Mapped[str | None] = mapped_column(String)
+    status_code: Mapped[int | None] = mapped_column(Integer)
     status: Mapped[str] = mapped_column(String(32))
     reason: Mapped[str | None] = mapped_column(String(64))
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)

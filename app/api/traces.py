@@ -30,7 +30,12 @@ def list_traces(
     """Returns recent persisted requests for an administrator."""
 
     factory = getattr(request.app.state, "trace_session_factory", SessionFactory)
-    query = select(Trace).order_by(Trace.started_at.desc(), Trace.trace_id.desc()).limit(limit)
+    query = (
+        select(Trace)
+        .where(Trace.method.is_not(None), Trace.path.is_not(None), Trace.status_code.is_not(None))
+        .order_by(Trace.started_at.desc(), Trace.trace_id.desc())
+        .limit(limit)
+    )
     with factory() as session:
         return [
             TraceSummary(

@@ -10,7 +10,9 @@ from starlette.responses import PlainTextResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.db.models import Span, Trace
-from app.db.session import SessionFactory
+from app.db.session import DATABASE_URL, make_trace_writer
+
+TraceWriter = make_trace_writer(DATABASE_URL)
 
 
 _LOGGER = logging.getLogger("uvicorn.error.request_tracing")
@@ -20,7 +22,7 @@ _HTTP_METHODS = frozenset(
 TRACE_HEADER = "X-Trace-ID"
 
 
-def _outcome(status_code: int, failed: bool) -> tuple[str, str | None]:
+def _outcome(status_code: int, failed: bool, refused: bool) -> tuple[str, str | None]:
     if failed:
         return "system_error", "unhandled_exception"
     if status_code in (401, 403):
@@ -30,9 +32,11 @@ def _outcome(status_code: int, failed: bool) -> tuple[str, str | None]:
     if status_code >= 500:
         return "system_error", "server_error"
     if status_code == 422:
-        return "client_error", "validation_error"
+        return "system_error", "validation_error"
     if status_code >= 400:
-        return "client_error", "client_error"
+        return "system_error", "http_request_error"
+    if refused:
+        return "refusal", "insufficient_evidence"
     return "success", None
 
 
@@ -45,7 +49,7 @@ def _save_request_trace(scope: Scope, trace: Trace) -> None:
         trace.status_code,
         trace.duration_ms,
     )
-    factory = getattr(scope["app"].state, "trace_session_factory", SessionFactory)
+    factory = getattr(scope["app"].state, "trace_session_factory", TraceWriter)
     try:
         with factory() as session:
             session.add(trace)
@@ -110,7 +114,9 @@ class RequestTracingMiddleware:
             failed = True
             raise
         finally:
-            status, reason = _outcome(status_code, failed)
+            status, reason = _outcome(
+                status_code, failed, scope["state"].get("evidence_refused", False)
+            )
             method = scope["method"]
             await run_in_threadpool(
                 _save_request_trace,
