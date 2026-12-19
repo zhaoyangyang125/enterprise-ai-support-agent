@@ -113,3 +113,57 @@ def test_locked_writer_does_not_block_reads(isolated_trace_store, monkeypatch, c
             assert session.get(Trace, key) is not None
     finally:
         writer.kw["bind"].dispose()
+
+
+def test_keepalive_trace_completeness(isolated_trace_store, monkeypatch):
+    """Use a real socket: TestClient waits for ASGI cleanup between requests."""
+    import socket
+    from threading import Thread
+    from time import monotonic, sleep
+
+    import httpx
+    import uvicorn
+    from app.db.session import make_trace_writer
+
+    writer = make_trace_writer(str(isolated_trace_store.kw["bind"].url))
+    monkeypatch.setattr(app.state, "trace_session_factory", writer)
+    config = uvicorn.Config(app, lifespan="off", log_config=None, access_log=False)
+    server = uvicorn.Server(config)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        url = f"http://127.0.0.1:{sock.getsockname()[1]}/api/nope"
+        thread = Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
+        thread.start()
+        try:
+            deadline = monotonic() + 10
+            while not server.started:
+                assert thread.is_alive() and monotonic() < deadline
+                sleep(0.01)
+            with httpx.Client(trust_env=False) as client:
+                def request_id(_):
+                    response = client.get(url)
+                    assert response.status_code == 404
+                    return response.headers["X-Trace-ID"]
+
+                expected = set()
+                for workers in (1, 1, 1, 2, 4, 8):
+                    with ThreadPoolExecutor(max_workers=workers) as pool:
+                        ids = set(pool.map(request_id, range(300)))
+                    assert len(ids) == 300 and not expected.intersection(ids)
+                    expected.update(ids)
+                    deadline = monotonic() + 2
+                    while True:
+                        with isolated_trace_store() as session:
+                            saved = set(session.scalars(select(Trace.trace_id)))
+                            spans = list(session.scalars(select(Span.trace_id)))
+                        if saved == expected and len(spans) == len(expected):
+                            assert set(spans) == expected
+                            break
+                        assert monotonic() < deadline, (workers, len(saved), len(expected))
+                        sleep(0.025)
+                    print(f"workers={workers} saved={len(saved)} spans={len(spans)}")
+        finally:
+            server.should_exit = True
+            thread.join(timeout=10)
+            writer.kw["bind"].dispose()
+            assert not thread.is_alive()
