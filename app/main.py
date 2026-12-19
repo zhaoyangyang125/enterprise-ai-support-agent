@@ -2,10 +2,13 @@ from contextlib import asynccontextmanager
 from collections.abc import AsyncIterator
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
+from app.tracing import stage
 from app.api.chat import router as chat_router
 from app.api.error_handlers import (
     leave_balance_not_found_handler,
@@ -33,6 +36,21 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
 
 app = FastAPI(title="Enterprise AI Support Agent", lifespan=lifespan)
 app.add_middleware(RequestTracingMiddleware)
+
+
+@app.exception_handler(RequestValidationError)
+async def trace_invalid_identity(request: Request, exc: RequestValidationError):
+    if any(
+        len(e["loc"]) == 2 and e["loc"][0] == "header"
+        and str(e["loc"][1]).lower() == "x-user-id"
+        for e in exc.errors()
+    ):
+        request.state.missing_identity = True
+        with stage("authentication") as span:
+            span.fail("permission_denied")
+    return await request_validation_exception_handler(request, exc)
+
+
 app.add_exception_handler(Exception, unhandled_error_response)
 app.add_exception_handler(
     LeaveBalanceNotFoundError,

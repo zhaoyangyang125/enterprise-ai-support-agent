@@ -13,6 +13,7 @@ from starlette.responses import PlainTextResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.db.models import Span, Trace
+from app.tracing import Capture, capture
 from app.db.session import DATABASE_URL, make_trace_writer
 
 TraceWriter = make_trace_writer(DATABASE_URL)
@@ -45,7 +46,7 @@ def _outcome(status_code: int, failed: bool, refused: bool) -> tuple[str, str | 
 
 _writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="trace-writer")
 _pending_lock = Lock()
-_pending: dict[sessionmaker, list[tuple[Trace, Future]]] = {}
+_pending: dict[sessionmaker, list[tuple[Trace, Capture, Future]]] = {}
 
 
 def _flush_batch(factory: sessionmaker) -> None:
@@ -54,11 +55,11 @@ def _flush_batch(factory: sessionmaker) -> None:
         batch = _pending.pop(factory)
     try:
         with factory() as session:
-            session.add_all(trace for trace, _ in batch)
+            session.add_all(trace for trace, tree, _ in batch)
             session.flush()
             session.add_all(
                 Span(
-                    span_id=uuid4().hex,
+                    span_id=tree.root_id,
                     trace_id=trace.trace_id,
                     name="http.request",
                     kind="request",
@@ -67,22 +68,28 @@ def _flush_batch(factory: sessionmaker) -> None:
                     started_at=trace.started_at,
                     duration_ms=trace.duration_ms,
                 )
-                for trace, _ in batch
+                for trace, tree, _ in batch
             )
+            session.flush()
+            # Parent spans are appended on entry, before their nested calls.
+            for _, tree, _ in batch:
+                for position, span in enumerate(tree.spans, start=1):
+                    span.attributes = {**(span.attributes or {}), "position": position}
+                    session.add(span)
             session.commit()
     except Exception as error:
-        for trace, _ in batch:
+        for trace, tree, _ in batch:
             _LOGGER.error(
                 "api_trace_persistence_failed trace_id=%s error_type=%s",
                 trace.trace_id, type(error).__name__,
             )
     finally:
-        for _, done in batch:
+        for _, _, done in batch:
             if done.set_running_or_notify_cancel():
                 done.set_result(None)
 
 
-async def _save_request_trace(scope: Scope, trace: Trace) -> None:
+async def _save_request_trace(scope: Scope, trace: Trace, tree: Capture) -> None:
     _LOGGER.info(
         "api_request trace_id=%s method=%s path=%s status_code=%d duration_ms=%.3f",
         trace.trace_id,
@@ -98,7 +105,7 @@ async def _save_request_trace(scope: Scope, trace: Trace) -> None:
         if len(pending) >= 512:
             _LOGGER.error("api_trace_persistence_failed trace_id=%s error_type=QueueFull", trace.trace_id)
             return
-        pending.append((trace, done))
+        pending.append((trace, tree, done))
         if len(pending) == 1:
             _writer.submit(_flush_batch, factory)
     await asyncio.wrap_future(done)
@@ -138,7 +145,8 @@ class RequestTracingMiddleware:
             await send(message)
 
         try:
-            await self.app(scope, receive, send_with_trace_id)
+            with capture(trace_id) as tree:
+                await self.app(scope, receive, send_with_trace_id)
         except Exception:
             failed = True
             raise
@@ -146,6 +154,14 @@ class RequestTracingMiddleware:
             status, reason = _outcome(
                 status_code, failed, scope["state"].get("evidence_refused", False)
             )
+            if status_code == 422 and scope["state"].get("missing_identity"):
+                status, reason = "permission_denied", "permission_denied"
+            elif status == "system_error":
+                # Nested failures are recorded in execution order, deepest last.
+                failed_stages = [s for s in tree.spans if s.status == "system_error"]
+                if failed_stages:
+                    last = failed_stages[-1]
+                    reason = last.reason or reason
             method = scope["method"]
             await _save_request_trace(
                 scope,
@@ -159,6 +175,7 @@ class RequestTracingMiddleware:
                     started_at=started_at,
                     duration_ms=(perf_counter() - started) * 1000,
                 ),
+                tree,
             )
 
 

@@ -12,6 +12,7 @@ from app.schemas.rag import (
 )
 from app.services.authorization_service import AuthorizationService
 from app.services.context_expander import ContextExpander
+from app.tracing import stage
 
 
 NO_EVIDENCE_MESSAGE = "十分な根拠資料が見つからないため、この社内規定については回答できません。"
@@ -81,41 +82,52 @@ class RagService:
     ) -> RagAnswerResponse:
         """只使用当前用户有权读取且证据充分的片段回答。 / Answers only with sufficiently relevant chunks readable by the current user."""
 
-        allowed_version_ids = (
-            self._authorization_service.get_readable_document_version_ids(current_user)
-        )
+        with stage("authorization"):
+            allowed_version_ids = (
+                self._authorization_service.get_readable_document_version_ids(current_user)
+            )
         if not allowed_version_ids:
-            return self._no_evidence()
+            with stage("evidence") as span:
+                span.mark("refusal", "insufficient_evidence")
+                return self._no_evidence()
 
-        retrieved = self._vector_repository.search(
-            query=query,
-            allowed_document_version_ids=allowed_version_ids,
-            limit=self._retrieval_limit,
-            metadata_filter=metadata_filter,
-        )
-        # Repository 已在检索时过滤；这里再防御性检查，避免错误实现泄漏给 LLM。
-        # Retrieval filters first; this final check protects the LLM boundary.
-        authorized_chunks: list[RetrievedChunk] = []
-        for chunk in retrieved:
-            if chunk.document_version_id in allowed_version_ids:
-                authorized_chunks.append(chunk)
-        identifier_chunks = self._prefer_exact_identifier_chunks(
-            query,
-            authorized_chunks,
-        )
-        evidence = self._select_sufficient_evidence(identifier_chunks)
-        if not evidence:
-            return self._no_evidence()
-        if self._context_expander is not None:
-            # 证据门限通过之后才追加支撑片段;再次确认授权范围。 / Added only after the gate passed; authorization re-checked.
-            evidence = evidence + [
-                chunk
-                for chunk in self._context_expander.expand(evidence, allowed_version_ids)
+        with stage("retrieval") as span:
+            retrieved = self._vector_repository.search(
+                query=query,
+                allowed_document_version_ids=allowed_version_ids,
+                limit=self._retrieval_limit,
+                metadata_filter=metadata_filter,
+            )
+            # Retrieval filters first; this final check protects the LLM boundary.
+            authorized_chunks = [
+                chunk for chunk in retrieved
                 if chunk.document_version_id in allowed_version_ids
             ]
+            if not authorized_chunks:
+                span.mark("success", "empty_retrieval")
+
+        with stage("evidence") as span:
+            identifier_chunks = self._prefer_exact_identifier_chunks(
+                query,
+                authorized_chunks,
+            )
+            evidence = self._select_sufficient_evidence(identifier_chunks)
+            if not evidence:
+                span.mark("refusal", "insufficient_evidence")
+                return self._no_evidence()
+            if self._context_expander is not None:
+                # Added only after the gate passed; authorization re-checked.
+                evidence = evidence + [
+                    chunk
+                    for chunk in self._context_expander.expand(evidence, allowed_version_ids)
+                    if chunk.document_version_id in allowed_version_ids
+                ]
+
+        with stage("generation"):
+            answer = self._answer_generator.generate(query, evidence)
 
         return RagAnswerResponse(
-            answer=self._answer_generator.generate(query, evidence),
+            answer=answer,
             evidence_found=True,
             sources=self._build_citations(evidence),
         )

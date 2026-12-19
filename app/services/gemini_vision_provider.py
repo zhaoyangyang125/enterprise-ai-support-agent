@@ -9,6 +9,7 @@ from pathlib import Path
 import httpx
 
 from app.services.vision_service import VisionContext, VisionDescription, VisionResult
+from app.tracing import model_call
 
 _LOGGER = logging.getLogger(__name__)
 DEFAULT_VISION_MODEL = "gemini-3.5-flash"
@@ -88,29 +89,39 @@ class GeminiVisionProvider:
             }
             url = "https://generativelanguage.googleapis.com/v1beta/models/"
             url += self._model_name + ":generateContent"
-            with httpx.Client(timeout=self._timeout, transport=self._transport,
-                              follow_redirects=False) as client:
-                response = client.post(url, headers={"x-goog-api-key": self._api_key}, json=payload)
-                response.raise_for_status()
-                body = response.json()
-            candidates = body.get("candidates", [])
-            if not candidates:
-                return self._failure("no_vision_candidate")
-            candidate = candidates[0]
-            if candidate.get("finishReason") != "STOP":
-                return self._failure("incomplete_vision_response")
-            candidate_content = candidate.get("content", {})
-            parts = candidate_content.get("parts", [])
-            text_parts = []
-            for part in parts:
-                if not part.get("thought") and isinstance(part.get("text"), str):
-                    text_parts.append(part["text"])
-            output_text = "".join(text_parts)
-            description = VisionDescription.model_validate_json(output_text)
-            if not description.summary.strip():
-                return self._failure("empty_vision_summary")
-            return VisionResult(success=True, provider_name="gemini",
-                                model_name=self._model_name, description=description)
+            with model_call(provider="gemini", model_name=self._model_name,
+                            operation="vision", billing_unit="token", retry_index=0) as call:
+                with httpx.Client(timeout=self._timeout, transport=self._transport,
+                                  follow_redirects=False) as client:
+                    response = client.post(url, headers={"x-goog-api-key": self._api_key}, json=payload)
+                    response.raise_for_status()
+                    body = response.json()
+                usage = body.get("usageMetadata")
+                if isinstance(usage, dict):
+                    call.usage(input_tokens=usage.get("promptTokenCount"),
+                               output_tokens=usage.get("candidatesTokenCount"),
+                               total_tokens=usage.get("totalTokenCount"))
+                candidates = body.get("candidates", [])
+                if not candidates:
+                    call.fail("external_service_error")
+                    return self._failure("no_vision_candidate")
+                candidate = candidates[0]
+                if candidate.get("finishReason") != "STOP":
+                    call.fail("external_service_error")
+                    return self._failure("incomplete_vision_response")
+                candidate_content = candidate.get("content", {})
+                parts = candidate_content.get("parts", [])
+                text_parts = []
+                for part in parts:
+                    if not part.get("thought") and isinstance(part.get("text"), str):
+                        text_parts.append(part["text"])
+                output_text = "".join(text_parts)
+                description = VisionDescription.model_validate_json(output_text)
+                if not description.summary.strip():
+                    call.fail("external_service_error")
+                    return self._failure("empty_vision_summary")
+                return VisionResult(success=True, provider_name="gemini",
+                                    model_name=self._model_name, description=description)
         except httpx.TimeoutException:
             return self._failure("vision_timeout")
         except httpx.HTTPStatusError as error:
