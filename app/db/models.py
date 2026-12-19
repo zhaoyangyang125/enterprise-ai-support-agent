@@ -1,6 +1,19 @@
 from datetime import date, datetime
+from decimal import Decimal
 
-from sqlalchemy import Boolean, Date, DateTime, Float, ForeignKey, Integer, String, UniqueConstraint
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    Date,
+    DateTime,
+    Float,
+    ForeignKey,
+    ForeignKeyConstraint,
+    Integer,
+    Numeric,
+    String,
+    UniqueConstraint,
+)
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
@@ -138,3 +151,97 @@ class PendingLeaveAction(Base):
         ForeignKey("leave_requests.request_id"),
         nullable=True,
     )
+
+
+class Trace(Base):
+    """Records an HTTP request or an offline evaluation without HTTP metadata."""
+
+    __tablename__ = "traces"
+
+    trace_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    method: Mapped[str | None] = mapped_column(String(16))
+    path: Mapped[str | None] = mapped_column(String)
+    status_code: Mapped[int | None] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(String(32))
+    reason: Mapped[str | None] = mapped_column(String(64))
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    duration_ms: Mapped[float] = mapped_column(Float)
+
+
+class Span(Base):
+    """Records a request stage and its parent within the trace."""
+
+    __tablename__ = "spans"
+    __table_args__ = (
+        UniqueConstraint("trace_id", "span_id", name="uq_span_trace_and_id"),
+        ForeignKeyConstraint(
+            ("trace_id", "parent_span_id"),
+            ("spans.trace_id", "spans.span_id"),
+            name="fk_span_parent_in_same_trace",
+        ),
+    )
+
+    span_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    trace_id: Mapped[str] = mapped_column(ForeignKey("traces.trace_id"))
+    parent_span_id: Mapped[str | None] = mapped_column(String(32))
+    name: Mapped[str] = mapped_column(String)
+    kind: Mapped[str] = mapped_column(String(32))
+    status: Mapped[str] = mapped_column(String(32))
+    reason: Mapped[str | None] = mapped_column(String(64))
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    duration_ms: Mapped[float] = mapped_column(Float)
+    retry_index: Mapped[int] = mapped_column(Integer, default=0)
+    model_name: Mapped[str | None] = mapped_column(String)
+    input_tokens: Mapped[int | None] = mapped_column(Integer)
+    output_tokens: Mapped[int | None] = mapped_column(Integer)
+    total_tokens: Mapped[int | None] = mapped_column(Integer)
+    billing_unit: Mapped[str | None] = mapped_column(String)
+    billed_units: Mapped[Decimal | None] = mapped_column(Numeric(20, 8))
+    cost_amount: Mapped[Decimal | None] = mapped_column(Numeric(20, 8))
+    currency: Mapped[str | None] = mapped_column(String(3))
+    price_version: Mapped[str | None] = mapped_column(String)
+    pricing_rates: Mapped[dict | None] = mapped_column(JSON)
+    evidence_refs: Mapped[list | None] = mapped_column(JSON)
+    attributes: Mapped[dict | None] = mapped_column(JSON)
+
+
+class EvaluationRun(Base):
+    """Records the inputs and provenance of one batch of evaluations."""
+
+    __tablename__ = "evaluation_runs"
+
+    run_id: Mapped[str] = mapped_column(String, primary_key=True)
+    dataset_version: Mapped[str] = mapped_column(String)
+    dataset_sha256: Mapped[str] = mapped_column(String(64))
+    dataset_split: Mapped[str] = mapped_column(String)
+    configuration: Mapped[dict] = mapped_column(JSON)
+    code_version: Mapped[str] = mapped_column(String)
+    run_mode: Mapped[str] = mapped_column(String)
+    status: Mapped[str] = mapped_column(String(32))
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class EvaluationResult(Base):
+    """Records the score and judgment of a case, approach and repetition."""
+
+    __tablename__ = "evaluation_results"
+    __table_args__ = (
+        UniqueConstraint(
+            "run_id",
+            "case_id",
+            "approach",
+            "repetition",
+            name="uq_evaluation_result_case_approach_repetition",
+        ),
+    )
+
+    result_id: Mapped[str] = mapped_column(String, primary_key=True)
+    run_id: Mapped[str] = mapped_column(ForeignKey("evaluation_runs.run_id"))
+    trace_id: Mapped[str] = mapped_column(ForeignKey("traces.trace_id"), index=True)
+    case_id: Mapped[str] = mapped_column(String)
+    approach: Mapped[str] = mapped_column(String)
+    repetition: Mapped[int] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(String(32))
+    score: Mapped[float | None] = mapped_column(Float)
+    judgment: Mapped[dict | None] = mapped_column(JSON)

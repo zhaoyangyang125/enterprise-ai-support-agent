@@ -8,6 +8,10 @@ const uploadFeedback = document.querySelector("#upload-feedback");
 const fileInput = document.querySelector("#document-file");
 const fileLabel = document.querySelector("#file-label");
 const statusList = document.querySelector("#document-status-list");
+const traceList = document.querySelector("#trace-list");
+const traceFeedback = document.querySelector("#trace-feedback");
+const chatView = document.querySelector("#chat-view");
+const historyView = document.querySelector("#request-history");
 const imageDisposers = [];
 let identityGeneration = 0;
 
@@ -19,6 +23,8 @@ for (const selector of ["#user-id", "#department-id", "#role-ids"]) {
     imageDisposers.length = 0;
     chatFeed.replaceChildren();
     statusList.replaceChildren();
+    traceList.replaceChildren();
+    traceFeedback.textContent = "ユーザー設定が変更されました。履歴を更新してください。";
   });
 }
 window.addEventListener("pagehide", () => {
@@ -86,6 +92,93 @@ function addSources(messageElement, sources) {
     list.append(card);
   }
   messageElement.append(list);
+}
+
+function formatTraceTime(value) {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "日時不明";
+  return new Intl.DateTimeFormat("ja-JP", {
+    timeZone: "Asia/Tokyo",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  }).format(date);
+}
+
+async function copyTraceId(traceId) {
+  try {
+    if (globalThis.navigator?.clipboard?.writeText) {
+      await globalThis.navigator.clipboard.writeText(traceId);
+      traceFeedback.textContent = "Trace ID をコピーしました。";
+      return;
+    }
+    traceFeedback.textContent = "この環境ではクリップボードを利用できません。";
+  } catch (_error) {
+    traceFeedback.textContent = "Trace ID をコピーできませんでした。";
+  }
+}
+
+function renderTraces(traces) {
+  traceList.replaceChildren();
+  if (traces.length === 0) {
+    const row = createElement("tr");
+    row.append(createElement("td", "history-message", "記録されたリクエストはありません。"));
+    row.children[0].colSpan = 6;
+    traceList.append(row);
+    return;
+  }
+
+  for (const item of traces) {
+    const row = createElement("tr");
+    const traceCell = createElement("td", "trace-id-cell");
+    traceCell.append(document.createTextNode(item.trace_id));
+    const copyButton = createElement("button", "trace-copy-button", "コピー");
+    copyButton.type = "button";
+    copyButton.setAttribute("aria-label", `Trace ID ${item.trace_id} をコピー`);
+    copyButton.addEventListener("click", () => copyTraceId(item.trace_id));
+    traceCell.append(copyButton);
+
+    const status = item.status_code;
+    const statusCell = createElement("td", `status-code${Number(status) >= 400 ? " error" : ""}`, status == null ? "—" : String(status));
+    const duration = Number(item.duration_ms);
+    row.append(
+      traceCell,
+      createElement("td", "", item.method || "—"),
+      createElement("td", "history-path", item.path || "—"),
+      statusCell,
+      createElement("td", "", formatTraceTime(item.started_at)),
+      createElement("td", "", Number.isFinite(duration) ? `${duration.toFixed(1)} ms` : "—"),
+    );
+    traceList.append(row);
+  }
+}
+
+async function loadTraces() {
+  const requestGeneration = identityGeneration;
+  traceFeedback.textContent = "";
+  const loading = createElement("tr");
+  const loadingCell = createElement("td", "history-message", "履歴を取得しています…");
+  loadingCell.colSpan = 6;
+  loading.append(loadingCell);
+  traceList.replaceChildren(loading);
+  try {
+    const response = await fetch("/api/traces", { headers: authenticationHeaders() });
+    if (!response.ok) throw new Error(await responseError(response));
+    const traces = await response.json();
+    if (requestGeneration !== identityGeneration) return;
+    renderTraces(Array.isArray(traces) ? traces : []);
+  } catch (error) {
+    if (requestGeneration !== identityGeneration) return;
+    const row = createElement("tr");
+    const cell = createElement("td", "history-message", (error instanceof TypeError ? "通信に失敗しました。再試行してください。" : error.message) || "履歴を取得できませんでした。");
+    cell.colSpan = 6;
+    row.append(cell);
+    traceList.replaceChildren(row);
+  }
 }
 
 async function responseError(response) {
@@ -265,5 +358,18 @@ async function loadDocumentStatuses() {
 document
   .querySelector("#refresh-status")
   .addEventListener("click", loadDocumentStatuses);
+document
+  .querySelector("#refresh-traces")
+  .addEventListener("click", loadTraces);
+
+function updatePageView() {
+  const showHistory = window.location?.hash === "#request-history";
+  chatView.hidden = showHistory;
+  historyView.hidden = !showHistory;
+  if (showHistory) void loadTraces();
+}
+
+window.addEventListener("hashchange", updatePageView);
 
 loadDocumentStatuses();
+updatePageView();

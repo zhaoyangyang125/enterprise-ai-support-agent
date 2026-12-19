@@ -9,6 +9,7 @@
     />
     <title>Enterprise AI Support Agent</title>
     <link rel="stylesheet" href="/static/styles.css" />
+    <link rel="stylesheet" href="/static/workspace.css" />
   </head>
   <body>
     <header class="topbar">
@@ -19,6 +20,10 @@
           <h1>AI Support Agent</h1>
         </div>
       </div>
+      <nav class="primary-nav" aria-label="メインナビゲーション" lang="ja">
+        <a href="#chat">AIチャット</a>
+        <a href="#request-history">リクエスト履歴</a>
+      </nav>
       <div class="runtime-badge">
         <span class="status-dot" aria-hidden="true"></span>
         Private demo · Mock認証
@@ -44,7 +49,40 @@
       </label>
     </section>
 
-    <main class="workspace-grid">
+    <section id="request-history" class="panel history-panel page-view" aria-labelledby="history-title" lang="ja" hidden>
+      <div class="panel-header">
+        <div>
+          <p class="section-kicker">運用・監査</p>
+          <h2 id="history-title">リクエスト履歴</h2>
+          <p class="history-description">記録されたリクエストを Trace ID から確認できます。</p>
+        </div>
+        <div class="history-actions">
+          <span class="admin-chip">ADMIN</span>
+          <button id="refresh-traces" class="icon-button" type="button">更新</button>
+        </div>
+      </div>
+      <div class="history-table-wrap">
+        <table class="history-table">
+          <caption class="visually-hidden">リクエストの Trace ID、HTTP メソッド、パス、結果、開始時刻、処理時間</caption>
+          <thead>
+            <tr>
+              <th scope="col">Trace ID</th>
+              <th scope="col">メソッド</th>
+              <th scope="col">パス</th>
+              <th scope="col">HTTP</th>
+              <th scope="col">開始時刻</th>
+              <th scope="col">処理時間</th>
+            </tr>
+          </thead>
+          <tbody id="trace-list" aria-live="polite">
+            <tr><td class="history-message" colspan="6">履歴を取得しています…</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p id="trace-feedback" class="history-feedback" role="status" aria-live="polite"></p>
+    </section>
+
+    <main id="chat-view" class="workspace-grid page-view">
       <section class="panel chat-panel" aria-labelledby="chat-title">
         <div class="panel-header">
           <div>

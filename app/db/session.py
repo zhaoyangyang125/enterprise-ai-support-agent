@@ -30,6 +30,15 @@ def enable_sqlite_foreign_keys(
         cursor.close()
 
 
+def make_trace_writer(url: str) -> sessionmaker[Session]:
+    """Bound lock waits without borrowing a business connection."""
+    writer = create_engine(
+        url, connect_args={"timeout": 0.1, "check_same_thread": False},
+        pool_size=1, max_overflow=0, pool_timeout=0.25,
+    )
+    return sessionmaker(bind=writer, expire_on_commit=False)
+
+
 def create_schema() -> None:
     """根据 SQLAlchemy 模型创建尚不存在的数据库表。 / Creates missing database tables from the SQLAlchemy models."""
 
