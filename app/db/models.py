@@ -4,6 +4,7 @@ from decimal import Decimal
 from sqlalchemy import (
     JSON,
     Boolean,
+    CheckConstraint,
     Date,
     DateTime,
     Float,
@@ -157,6 +158,17 @@ class Trace(Base):
     """Records an HTTP request or an offline evaluation without HTTP metadata."""
 
     __tablename__ = "traces"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('success','refusal','permission_denied','system_error')",
+            name="ck_trace_outcome",
+        ),
+        CheckConstraint(
+            "(method IS NULL AND path IS NULL AND status_code IS NULL) OR "
+            "(method IS NOT NULL AND path IS NOT NULL AND status_code IS NOT NULL)",
+            name="ck_trace_http_fields",
+        ),
+    )
 
     trace_id: Mapped[str] = mapped_column(String(32), primary_key=True)
     method: Mapped[str | None] = mapped_column(String(16))
@@ -173,6 +185,12 @@ class Span(Base):
 
     __tablename__ = "spans"
     __table_args__ = (
+        CheckConstraint("span_id <> parent_span_id", name="ck_span_not_own_parent"),
+        CheckConstraint("retry_index >= 0", name="ck_span_retry"),
+        CheckConstraint(
+            "input_tokens >= 0 AND output_tokens >= 0 AND total_tokens >= 0 AND billed_units >= 0",
+            name="ck_span_nonnegative_usage",
+        ),
         UniqueConstraint("trace_id", "span_id", name="uq_span_trace_and_id"),
         ForeignKeyConstraint(
             ("trace_id", "parent_span_id"),

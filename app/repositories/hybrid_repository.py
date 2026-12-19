@@ -12,6 +12,7 @@ from app.repositories.vector_repository import (
 )
 from app.schemas.rag import IndexedChunk, RetrievedChunk, RetrievalFilter
 from app.services.rag_provider_errors import RagProviderError
+from app.tracing import stage
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -366,7 +367,8 @@ class HybridVectorRepository:
         if self._reranker is not None and len(safe_results) > 1:
             pool = safe_results[: max(limit, self._rerank_candidates)]
             try:
-                safe_results = self._reranker.rerank(query, pool)
+                with stage("rerank"):
+                    safe_results = self._reranker.rerank(query, pool)
             except RagProviderError as error:
                 # 失敗しても RRF の順位で回答を続ける(理由は安全なコードのみ記録)。 / Falls back to the RRF order; logs only the safe error code.
                 _LOGGER.warning("rerank_failed_fallback_to_rrf reason=%s", error)

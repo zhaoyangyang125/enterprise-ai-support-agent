@@ -63,7 +63,7 @@
       </div>
       <div class="history-table-wrap">
         <table class="history-table">
-          <caption class="visually-hidden">リクエストの Trace ID、HTTP メソッド、パス、結果、開始時刻、処理時間</caption>
+          <caption class="visually-hidden">リクエストの Trace ID、HTTP メソッド、パス、HTTP、開始時刻、処理時間、結果</caption>
           <thead>
             <tr>
               <th scope="col">Trace ID</th>
@@ -72,14 +72,27 @@
               <th scope="col">HTTP</th>
               <th scope="col">開始時刻</th>
               <th scope="col">処理時間</th>
+              <th scope="col">結果</th>
             </tr>
           </thead>
           <tbody id="trace-list" aria-live="polite">
-            <tr><td class="history-message" colspan="6">履歴を取得しています…</td></tr>
+            <tr><td class="history-message" colspan="7">履歴を取得しています…</td></tr>
           </tbody>
         </table>
       </div>
       <p id="trace-feedback" class="history-feedback" role="status" aria-live="polite"></p>
+    </section>
+
+    <section id="trace-detail" class="panel history-panel trace-detail-panel page-view" aria-labelledby="trace-title" hidden>
+      <div class="panel-header">
+        <div>
+          <button id="back-to-history" class="trace-back" type="button">← リクエスト履歴に戻る</button>
+          <h2 id="trace-title" tabindex="-1">Trace 詳細</h2>
+        </div>
+        <span class="admin-chip">ADMIN</span>
+      </div>
+      <div id="trace-detail-content" class="trace-detail-content" aria-live="polite"></div>
+      <p id="trace-detail-feedback" class="history-feedback" role="status"></p>
     </section>
 
     <main id="chat-view" class="workspace-grid page-view">

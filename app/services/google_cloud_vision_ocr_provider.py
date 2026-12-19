@@ -3,6 +3,7 @@ import logging
 from pathlib import Path
 
 from app.services.ocr_service import OcrResult
+from app.tracing import model_call
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -41,15 +42,20 @@ class GoogleCloudVisionOcrProvider:
             except Exception:
                 return self._failure("ocr_client_configuration_error")
         try:
-            # 扫描企业文档需要整页文字结构，优先document而非普通text_detection。
-            response = self._client.document_text_detection(
-                image={"content": content}, timeout=self._timeout, retry=None)
-            if response.error.message:
-                return self._failure("ocr_api_error")
-            text = response.full_text_annotation.text.strip()
-            if not text:
-                return self._failure("ocr_empty_result")
-            return OcrResult(text, None, "google_cloud_vision", True)
+            with model_call(provider="google_cloud_vision", model_name="document_text_detection",
+                            operation="ocr", billing_unit="page", retry_index=0) as call:
+                # 扫描企业文档需要整页文字结构，优先document而非普通text_detection。
+                response = self._client.document_text_detection(
+                    image={"content": content}, timeout=self._timeout, retry=None)
+                if response.error.message:
+                    call.fail("external_service_error")
+                    return self._failure("ocr_api_error")
+                call.usage(billed_units=1)
+                text = response.full_text_annotation.text.strip()
+                if not text:
+                    call.fail("external_service_error")
+                    return self._failure("ocr_empty_result")
+                return OcrResult(text, None, "google_cloud_vision", True)
         except Exception:
             # 不上抛单页故障，下一页仍可调用；不记录含敏感内容的SDK异常正文。
             return self._failure("ocr_api_exception")

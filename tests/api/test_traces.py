@@ -81,7 +81,7 @@ def test_refusal_and_offline_trace(isolated_trace_store, monkeypatch):
     with isolated_trace_store() as session:
         trace = session.get(Trace, key)
         assert (trace.status, trace.reason) == ("refusal", "insufficient_evidence")
-        assert session.scalar(select(Span.status).where(Span.trace_id == key)) == "refusal"
+        assert session.scalar(select(Span.status).where(Span.trace_id == key, Span.kind == "request")) == "refusal"
         session.add(Trace(trace_id="offline", status="success", started_at=datetime.now(), duration_ms=1))
         session.commit()
     assert [row["trace_id"] for row in client.get("/api/traces", headers=ADMIN).json()] == [key]

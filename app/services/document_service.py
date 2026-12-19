@@ -11,6 +11,7 @@ from app.schemas.document import (
     ParsedBlock,
 )
 from app.schemas.rag import IndexedChunk
+from app.tracing import stage
 
 
 class DocumentService:
@@ -57,24 +58,25 @@ class DocumentService:
                 document_version_id,
                 file_name=original_name,
             )
-            blocks = self._parser_registry.parse_document(
-                stored_path, document_id, document_version_id, original_name,
-            )
-            if not blocks:
-                raise ValueError("The document did not contain indexable content")
-            chunks = []
-            chunk_id_counts: dict[str, int] = {}
-            for block in blocks:
-                chunk = self._to_chunk(
-                    block,
-                    original_name,
-                    document_id,
-                    document_version_id,
+            with stage("parsing"):
+                blocks = self._parser_registry.parse_document(
+                    stored_path, document_id, document_version_id, original_name,
                 )
-                duplicate_index = chunk_id_counts.get(chunk.chunk_id, 0)
-                chunk_id_counts[chunk.chunk_id] = duplicate_index + 1
-                chunk = self._with_unique_chunk_id(chunk, duplicate_index)
-                chunks.append(chunk)
+                if not blocks:
+                    raise ValueError("The document did not contain indexable content")
+                chunks = []
+                chunk_id_counts: dict[str, int] = {}
+                for block in blocks:
+                    chunk = self._to_chunk(
+                        block,
+                        original_name,
+                        document_id,
+                        document_version_id,
+                    )
+                    duplicate_index = chunk_id_counts.get(chunk.chunk_id, 0)
+                    chunk_id_counts[chunk.chunk_id] = duplicate_index + 1
+                    chunk = self._with_unique_chunk_id(chunk, duplicate_index)
+                    chunks.append(chunk)
             self._vector_index.upsert_chunks(chunks)
             if grant_read_to_user_id is not None:
                 self._repository.grant_user_read(

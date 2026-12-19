@@ -55,6 +55,9 @@ def check_links(root: Path, files: list[Path]) -> None:
                 continue
             if not in_fence:
                 targets.extend(MARKDOWN_LINK.findall(line))
+                reference = re.match(r"^ {0,3}\[(?!\^)[^\]]+\]:\s*(<[^>]+>|\S+)", line)
+                if reference:
+                    targets.append(reference.group(1))
         for target in targets:
             target = target.strip().strip("<>")
             parsed = urlsplit(target)

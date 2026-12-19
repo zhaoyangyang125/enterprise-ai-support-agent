@@ -8,6 +8,7 @@ import httpx
 
 from app.schemas.rag import RetrievedChunk
 from app.services.rag_provider_errors import RagProviderError
+from app.tracing import model_call
 
 
 def _validate_model_name(model_name: str) -> None:
@@ -46,24 +47,32 @@ class _DashScopeClient:
         url = f"{self._base_url}/{endpoint.lstrip('/')}"
         for attempt in range(1, self._max_attempts + 1):
             try:
-                with httpx.Client(
-                    timeout=self._timeout_seconds,
-                    transport=self._transport,
-                    follow_redirects=False,
-                ) as client:
-                    response = client.post(
-                        url,
-                        headers={
-                            "Authorization": f"Bearer {self._api_key}",
-                            "Content-Type": "application/json",
-                        },
-                        json=payload,
-                    )
-                    response.raise_for_status()
-                    body = response.json()
-                if not isinstance(body, dict):
-                    raise RagProviderError("rag_provider_invalid_response")
-                return body
+                operation = {"embeddings": "embedding", "chat/completions": "answer_generation", "reranks": "rerank"}[endpoint]
+                with model_call(provider="dashscope", model_name=payload["model"],
+                                operation=operation, billing_unit="token", retry_index=attempt - 1) as call:
+                    with httpx.Client(
+                        timeout=self._timeout_seconds,
+                        transport=self._transport,
+                        follow_redirects=False,
+                    ) as client:
+                        response = client.post(
+                            url,
+                            headers={
+                                "Authorization": f"Bearer {self._api_key}",
+                                "Content-Type": "application/json",
+                            },
+                            json=payload,
+                        )
+                        response.raise_for_status()
+                        body = response.json()
+                    if not isinstance(body, dict):
+                        raise RagProviderError("rag_provider_invalid_response")
+                    usage = body.get("usage")
+                    if isinstance(usage, dict):
+                        call.usage(input_tokens=usage.get("prompt_tokens"),
+                                   output_tokens=usage.get("completion_tokens"),
+                                   total_tokens=usage.get("total_tokens"))
+                    return body
             except httpx.TimeoutException as error:
                 if attempt < self._max_attempts:
                     self._wait_before_retry(attempt)
