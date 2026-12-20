@@ -7,6 +7,7 @@ import httpx
 
 from app.schemas.rag import RetrievedChunk
 from app.services.rag_provider_errors import RagProviderError
+from app.tracing import model_call
 
 
 def _validate_model_name(model_name: str) -> None:
@@ -43,21 +44,29 @@ class _GeminiClient:
         """调用模型端点；仅用固定错误码报告故障。 / Calls a model endpoint with safe failures."""
         url = f"{self._base_url}/models/{self.model_name}:{operation}"
         try:
-            with httpx.Client(
-                timeout=self._timeout_seconds,
-                transport=self._transport,
-                follow_redirects=False,
-            ) as client:
-                response = client.post(
-                    url,
-                    headers={"x-goog-api-key": self._api_key},
-                    json=payload,
-                )
-                response.raise_for_status()
-                body = response.json()
-            if not isinstance(body, dict):
-                raise RagProviderError("rag_provider_invalid_response")
-            return body
+            trace_operation = {"batchEmbedContents": "embedding", "generateContent": "answer_generation"}[operation]
+            with model_call(provider="gemini", model_name=self.model_name,
+                            operation=trace_operation, billing_unit="token", retry_index=0) as call:
+                with httpx.Client(
+                    timeout=self._timeout_seconds,
+                    transport=self._transport,
+                    follow_redirects=False,
+                ) as client:
+                    response = client.post(
+                        url,
+                        headers={"x-goog-api-key": self._api_key},
+                        json=payload,
+                    )
+                    response.raise_for_status()
+                    body = response.json()
+                if not isinstance(body, dict):
+                    raise RagProviderError("rag_provider_invalid_response")
+                usage = body.get("usageMetadata")
+                if isinstance(usage, dict):
+                    call.usage(input_tokens=usage.get("promptTokenCount"),
+                               output_tokens=usage.get("candidatesTokenCount"),
+                               total_tokens=usage.get("totalTokenCount"))
+                return body
         except httpx.TimeoutException as error:
             raise RagProviderError("rag_provider_timeout") from error
         except httpx.HTTPStatusError as error:

@@ -8,6 +8,7 @@ from app.auth.context import CurrentUser, get_current_user
 from app.dependencies import get_document_service
 from app.schemas.document import DocumentUploadResponse, DocumentVersionStatus
 from app.services.document_service import DocumentService
+from app.tracing import stage
 
 
 router = APIRouter(prefix="/api/admin/documents", tags=["documents"])
@@ -22,12 +23,13 @@ def require_document_admin(
 ) -> CurrentUser:
     """限制文档管理接口只能由开发阶段的 ADMIN 角色调用。 / Restricts document management APIs to the development ADMIN role."""
 
-    if "ADMIN" not in current_user.role_ids:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Document administration permission is required.",
-        )
-    return current_user
+    with stage("authorization"):
+        if "ADMIN" not in current_user.role_ids:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Document administration permission is required.",
+            )
+        return current_user
 
 
 @router.post(

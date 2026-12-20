@@ -12,6 +12,12 @@ const traceList = document.querySelector("#trace-list");
 const traceFeedback = document.querySelector("#trace-feedback");
 const chatView = document.querySelector("#chat-view");
 const historyView = document.querySelector("#request-history");
+const detailView = document.querySelector("#trace-detail");
+const detailContent = document.querySelector("#trace-detail-content");
+const detailFeedback = document.querySelector("#trace-detail-feedback");
+const historyTable = document.querySelector(".history-table-wrap");
+let detailGeneration = 0;
+let listPosition = null;
 const imageDisposers = [];
 let identityGeneration = 0;
 
@@ -24,6 +30,10 @@ for (const selector of ["#user-id", "#department-id", "#role-ids"]) {
     chatFeed.replaceChildren();
     statusList.replaceChildren();
     traceList.replaceChildren();
+    if (!detailView.hidden) closeTraceDetail(false);
+    detailGeneration += 1;
+    detailContent.replaceChildren();
+    detailFeedback.textContent = "";
     traceFeedback.textContent = "ユーザー設定が変更されました。履歴を更新してください。";
   });
 }
@@ -95,6 +105,7 @@ function addSources(messageElement, sources) {
 }
 
 function formatTraceTime(value) {
+  if (value == null) return "日時不明";
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return "日時不明";
   return new Intl.DateTimeFormat("ja-JP", {
@@ -109,16 +120,17 @@ function formatTraceTime(value) {
   }).format(date);
 }
 
-async function copyTraceId(traceId) {
+async function copyTraceId(traceId, feedback = traceFeedback) {
+  const generation = identityGeneration;
   try {
     if (globalThis.navigator?.clipboard?.writeText) {
       await globalThis.navigator.clipboard.writeText(traceId);
-      traceFeedback.textContent = "Trace ID をコピーしました。";
+      if (generation === identityGeneration) feedback.textContent = "Trace ID をコピーしました。";
       return;
     }
-    traceFeedback.textContent = "この環境ではクリップボードを利用できません。";
+    feedback.textContent = "この環境ではクリップボードを利用できません。";
   } catch (_error) {
-    traceFeedback.textContent = "Trace ID をコピーできませんでした。";
+    if (generation === identityGeneration) feedback.textContent = "Trace ID をコピーできませんでした。";
   }
 }
 
@@ -127,7 +139,7 @@ function renderTraces(traces) {
   if (traces.length === 0) {
     const row = createElement("tr");
     row.append(createElement("td", "history-message", "記録されたリクエストはありません。"));
-    row.children[0].colSpan = 6;
+    row.children[0].colSpan = 7;
     traceList.append(row);
     return;
   }
@@ -135,7 +147,11 @@ function renderTraces(traces) {
   for (const item of traces) {
     const row = createElement("tr");
     const traceCell = createElement("td", "trace-id-cell");
-    traceCell.append(document.createTextNode(item.trace_id));
+    const detailButton = createElement("button", "trace-open-button", item.trace_id);
+    detailButton.type = "button";
+    detailButton.setAttribute("aria-label", `Trace ID ${item.trace_id} の詳細を開く`);
+    detailButton.addEventListener("click", () => openTraceDetail(item.trace_id, detailButton));
+    traceCell.append(detailButton);
     const copyButton = createElement("button", "trace-copy-button", "コピー");
     copyButton.type = "button";
     copyButton.setAttribute("aria-label", `Trace ID ${item.trace_id} をコピー`);
@@ -144,17 +160,193 @@ function renderTraces(traces) {
 
     const status = item.status_code;
     const statusCell = createElement("td", `status-code${Number(status) >= 400 ? " error" : ""}`, status == null ? "—" : String(status));
-    const duration = Number(item.duration_ms);
+
     row.append(
       traceCell,
       createElement("td", "", item.method || "—"),
       createElement("td", "history-path", item.path || "—"),
       statusCell,
       createElement("td", "", formatTraceTime(item.started_at)),
-      createElement("td", "", Number.isFinite(duration) ? `${duration.toFixed(1)} ms` : "—"),
+      createElement("td", "", formatDuration(item.duration_ms)),
+      createElement("td", "trace-result-cell"),
     );
+    row.children[6].append(traceStatus(item.status));
+    if (item.reason) row.children[6].append(createElement("small", "trace-reason", item.reason));
     traceList.append(row);
   }
+}
+
+function formatDuration(value) {
+  return value != null && Number.isFinite(Number(value)) ? `${Number(value).toFixed(1)} ms` : "不明";
+}
+
+function traceStatus(status) {
+  const labels = {
+    success: "成功", refusal: "回答見送り", permission_denied: "権限拒否",
+    system_error: "システムエラー", failed: "失敗", error: "エラー",
+    skipped: "スキップ", empty: "結果なし",
+  };
+  const tone = status === "success" ? "ok" :
+    ["system_error", "failed", "error", "permission_denied"].includes(status) ? "error" : "neutral";
+  return createElement("span", `trace-status ${tone}`, labels[status] || status || "不明");
+}
+
+function displayValue(value, fallback = "不明") {
+  return value == null ? fallback : String(value);
+}
+
+function displayCost(amount, currency) {
+  if (amount != null && !currency && Number(amount) === 0) return "0";
+  return amount == null ? "不明" : `${currency || "通貨不明"} ${amount}`;
+}
+
+function addTraceField(list, label, value) {
+  const field = createElement("div", "trace-field");
+  field.append(createElement("dt", "", label), createElement("dd", "", value));
+  list.append(field);
+}
+
+function spanCard(span, duration) {
+  const card = createElement("details", "span-card");
+  const title = createElement("summary", "span-heading");
+  const stage = createElement("span", "span-stage");
+  const labels = {
+    "http.request": "リクエスト", authentication: "認証", authorization: "権限確認",
+    routing: "ルーティング", parsing: "文書解析", retrieval: "検索", rerank: "再順位付け",
+    evidence: "根拠の確認", generation: "回答生成", answer_generation: "モデルによる回答生成",
+    get_leave_balance: "有給残日数の照会", search_document: "文書検索",
+    embedding: "ベクトル化", vision: "画像解析", ocr: "文字認識",
+  };
+  stage.append(createElement("strong", "", labels[span.name] || span.name),
+    createElement("small", "", labels[span.name] ? span.name : span.kind));
+  if (span.retry_index > 0) stage.append(createElement("span", "retry-label", `再試行 ${span.retry_index}`));
+  title.append(stage, traceStatus(span.status), createElement("span", "span-duration", formatDuration(span.duration_ms)));
+  const bar = createElement("progress", "span-duration-bar");
+  bar.max = duration > 0 ? duration : 1;
+  if (span.duration_ms != null) bar.value = Math.max(0, Number(span.duration_ms));
+  bar.setAttribute("aria-label", `処理時間 ${formatDuration(span.duration_ms)}`);
+  title.append(bar);
+  card.append(title);
+  const fields = createElement("dl", "span-fields");
+  if (span.reason) {
+    card.open = true;
+    addTraceField(fields, "理由", span.reason);
+  }
+  if (span.status !== "success" || span.retry_index > 0) card.open = true;
+  addTraceField(fields, "Span ID", span.span_id);
+  addTraceField(fields, "親 Span ID", displayValue(span.parent_span_id, "なし"));
+  addTraceField(fields, "開始時刻（JST）", formatTraceTime(span.started_at));
+  addTraceField(fields, "モデル", displayValue(span.model_name, "—"));
+  const usageLabels = { actual: "実測", estimated: "推定", unknown: "不明", none: "対象外" };
+  addTraceField(fields, "用量の種類", usageLabels[span.usage_kind] || "不明");
+  const usageFallback = span.usage_kind === "none" ? "対象外" : "不明";
+  addTraceField(fields, "入力 Token", displayValue(span.input_tokens, usageFallback));
+  addTraceField(fields, "出力 Token", displayValue(span.output_tokens, usageFallback));
+  addTraceField(fields, "合計 Token", displayValue(span.total_tokens, usageFallback));
+  addTraceField(fields, "課金単位", displayValue(span.billing_unit, usageFallback));
+  addTraceField(fields, "課金量", displayValue(span.billed_units, usageFallback));
+  addTraceField(fields, "費用", span.cost_amount == null ? usageFallback : displayCost(span.cost_amount, span.currency));
+  addTraceField(fields, "価格バージョン", displayValue(span.price_version, usageFallback));
+  card.append(fields);
+  return card;
+}
+
+function renderTraceDetail(result) {
+  const summary = createElement("section", "trace-overview");
+  const identifier = createElement("div", "trace-identifier");
+  identifier.append(createElement("code", "", result.trace_id));
+  const copyButton = createElement("button", "trace-copy-button", "コピー");
+  copyButton.type = "button";
+  copyButton.setAttribute("aria-label", "Trace ID をコピー");
+  copyButton.addEventListener("click", () => copyTraceId(result.trace_id, detailFeedback));
+  identifier.append(copyButton);
+  const header = createElement("div", "trace-overview-heading");
+  header.append(createElement("h3", "", [result.method, result.path].filter(Boolean).join(" ") || "記録された実行"), traceStatus(result.status));
+  summary.append(header, identifier);
+  const fields = createElement("dl", "trace-metrics");
+  addTraceField(fields, "HTTP", displayValue(result.status_code, "—"));
+  addTraceField(fields, "処理時間", formatDuration(result.duration_ms));
+  addTraceField(fields, "合計 Token", displayValue(result.total_tokens));
+  addTraceField(fields, "合計費用", displayCost(result.cost_amount, result.currency));
+  addTraceField(fields, "開始時刻（JST）", formatTraceTime(result.started_at));
+  if (result.reason) addTraceField(fields, "理由", result.reason);
+  summary.append(fields);
+
+  const timeline = createElement("section", "trace-timeline");
+  const spans = result.spans || [];
+  timeline.append(createElement("h3", "", `実行ステージ（${spans.length} 件）`));
+  if (!spans.length) {
+    timeline.append(createElement("p", "empty-state", "記録されたステージはありません。"));
+  } else {
+    const tree = createElement("ul", "span-tree");
+    const items = new Map();
+    const visited = new Set();
+    for (const span of spans) {
+      const item = createElement("li", "span-tree-item");
+      item.append(spanCard(span, result.duration_ms));
+      items.set(span.span_id, { item, children: [] });
+    }
+    for (const span of spans) {
+      const entry = items.get(span.span_id);
+      const parent = items.get(span.parent_span_id);
+      if (parent && parent !== entry) parent.children.push(entry);
+    }
+    function appendEntry(entry, list) {
+      if (visited.has(entry)) return;
+      visited.add(entry);
+      list.append(entry.item);
+      if (entry.children.length) {
+        const children = createElement("ul", "span-tree");
+        for (const child of entry.children) appendEntry(child, children);
+        if (children.children.length) entry.item.append(children);
+      }
+    }
+    for (const span of spans) {
+      if (!items.has(span.parent_span_id)) appendEntry(items.get(span.span_id), tree);
+    }
+    for (const entry of items.values()) appendEntry(entry, tree);
+    timeline.append(tree);
+  }
+  detailContent.replaceChildren(summary, timeline);
+}
+
+async function openTraceDetail(traceId, trigger) {
+  const generation = ++detailGeneration;
+  const identity = identityGeneration;
+  listPosition = {
+    trigger, top: window.scrollY || 0, left: historyTable.scrollLeft || 0,
+  };
+  historyView.hidden = true;
+  detailView.hidden = false;
+  detailFeedback.textContent = "";
+  detailContent.replaceChildren(createElement("p", "empty-state", "Trace 詳細を取得しています…"));
+  document.querySelector("#trace-title").focus();
+  window.scrollTo?.(0, 0);
+  try {
+    const response = await fetch(`/api/traces/${encodeURIComponent(traceId)}`, { headers: authenticationHeaders() });
+    if (!response.ok) throw new Error(await responseError(response));
+    const result = await response.json();
+    if (generation !== detailGeneration || identity !== identityGeneration) return;
+    renderTraceDetail(result);
+  } catch (error) {
+    if (generation !== detailGeneration || identity !== identityGeneration) return;
+    detailContent.replaceChildren(createElement("p", "empty-state",
+      error instanceof TypeError ? "通信に失敗しました。再試行してください。" : error.message));
+  }
+}
+
+function closeTraceDetail(restore = true) {
+  detailGeneration += 1;
+  detailView.hidden = true;
+  detailContent.replaceChildren();
+  detailFeedback.textContent = "";
+  historyView.hidden = false;
+  if (restore && listPosition) {
+    listPosition.trigger.focus({ preventScroll: true });
+    historyTable.scrollLeft = listPosition.left;
+    window.scrollTo?.(0, listPosition.top);
+  }
+  listPosition = null;
 }
 
 async function loadTraces() {
@@ -162,7 +354,7 @@ async function loadTraces() {
   traceFeedback.textContent = "";
   const loading = createElement("tr");
   const loadingCell = createElement("td", "history-message", "履歴を取得しています…");
-  loadingCell.colSpan = 6;
+  loadingCell.colSpan = 7;
   loading.append(loadingCell);
   traceList.replaceChildren(loading);
   try {
@@ -175,7 +367,7 @@ async function loadTraces() {
     if (requestGeneration !== identityGeneration) return;
     const row = createElement("tr");
     const cell = createElement("td", "history-message", (error instanceof TypeError ? "通信に失敗しました。再試行してください。" : error.message) || "履歴を取得できませんでした。");
-    cell.colSpan = 6;
+    cell.colSpan = 7;
     row.append(cell);
     traceList.replaceChildren(row);
   }
@@ -186,6 +378,8 @@ async function responseError(response) {
     const body = await response.json();
     if (typeof body.detail === "string") {
       const messages = {
+        "Trace administration permission is required.": "リクエスト履歴の閲覧には ADMIN 権限が必要です。",
+        "Trace not found.": "指定されたリクエストが見つかりません。",
         "Document administration permission is required.": "文書管理にはADMIN権限が必要です。",
         "The document could not be parsed into indexable content.": "検索可能な内容を文書から抽出できませんでした。",
         "Document processing failed.": "文書の処理に失敗しました。",
@@ -358,12 +552,15 @@ async function loadDocumentStatuses() {
 document
   .querySelector("#refresh-status")
   .addEventListener("click", loadDocumentStatuses);
+document.querySelector("#back-to-history").addEventListener("click", () => closeTraceDetail());
+
 document
   .querySelector("#refresh-traces")
   .addEventListener("click", loadTraces);
 
 function updatePageView() {
   const showHistory = window.location?.hash === "#request-history";
+  if (!detailView.hidden) closeTraceDetail(false);
   chatView.hidden = showHistory;
   historyView.hidden = !showHistory;
   if (showHistory) void loadTraces();

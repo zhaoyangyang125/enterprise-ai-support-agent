@@ -1,6 +1,8 @@
 from typing import Annotated
 
 from fastapi import Header
+
+from app.tracing import stage
 from pydantic import BaseModel, ConfigDict
 
 
@@ -24,13 +26,14 @@ def get_current_user(
 ) -> CurrentUser:
     """将开发用请求头转换为当前用户上下文。 / Converts the development header into the current-user context."""
 
-    role_ids = frozenset(
-        role_id.strip()
-        for role_id in (x_role_ids or "").split(",")
-        if role_id.strip()
-    )
-    return CurrentUser(
-        user_id=x_user_id,
-        department_id=x_department_id,
-        role_ids=role_ids,
-    )
+    with stage("authentication"):
+        role_ids = frozenset(
+            role_id.strip()
+            for role_id in (x_role_ids or "").split(",")
+            if role_id.strip()
+        )
+        return CurrentUser(
+            user_id=x_user_id,
+            department_id=x_department_id,
+            role_ids=role_ids,
+        )
