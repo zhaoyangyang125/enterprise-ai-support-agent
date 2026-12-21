@@ -1,6 +1,8 @@
-# Week 0｜Codex 开发与 Claude Code 独立 QA
+# Codex 与 Claude 开发及独立验收流程
 
-仓库为 [enterprise-ai-support-agent](https://github.com/zhaoyangyang125/enterprise-ai-support-agent)。本流程采用人工发起、GitHub 留档的方式。推送不会自动启动另一个助手。由项目负责人分别在两个客户端发起任务，并决定是否合并。
+仓库为 [enterprise-ai-support-agent](https://github.com/zhaoyangyang125/enterprise-ai-support-agent)。本流程采用人工发起、GitHub 留档的方式。推送不会自动启动另一个助手。Codex 统一负责项目管理、技术设计、任务分配和最终验收。Claude 按 Codex 分配执行开发和测试。负责人决定是否合并。
+
+Claude 开发时使用独立开发克隆和指定功能分支，按任务限定的文件、测试命令及验收条件工作。先确认远端、分支、基线 SHA 和工作树干净。交付差异和脱敏测试证据，由 Codex 集成、提交和推送。禁止在 QA 克隆中开发。参与实现者不得为同一变更签署独立 QA。Claude 参与实现时，Codex 安排未参与实现的验证者复核最新 SHA，缺少独立验证时标记待验收。开发者不得访问留出样本或盲测答案。
 
 ## 工作入口
 
@@ -10,9 +12,9 @@
 
 ## 一次交付
 
-1. 负责人确定 Issue 和验收范围。使用[功能](../.github/ISSUE_TEMPLATE/feature.md)或[缺陷](../.github/ISSUE_TEMPLATE/bug.md)模板，列出正常、异常和权限边界。Week 0 直接按初始化 PR 的清单验收。
+1. Codex 按负责人授权确定 Issue 和验收范围。使用[功能](../.github/ISSUE_TEMPLATE/feature.md)或[缺陷](../.github/ISSUE_TEMPLATE/bug.md)模板，列出正常、异常和权限边界。Week 0 直接按初始化 PR 的清单验收。
 2. Codex 从最新 main 创建独立分支，自测后按 [PR 模板](../.github/pull_request_template.md)提交证据，标注对应 Issue 和待测 head SHA。独立 QA 尚未完成时保持未勾选。
-3. 负责人把 PR 链接交给 Claude。Claude 核对远端、工作树及当前 head SHA，检查差异后运行适用测试。下方 PowerShell 片段仅用于干净的 QA 克隆。PR 号由委托人提供。
+3. Codex 把 PR 链接交给独立验证者。验证者 核对远端、工作树及当前 head SHA，检查差异后运行适用测试。下方 PowerShell 片段仅用于干净的 QA 克隆。PR 号由委托人提供。
 
 ~~~powershell
 $pr = Read-Host 'PR number'
@@ -28,8 +30,8 @@ git switch --detach $sha
 if ($LASTEXITCODE -ne 0 -or (git rev-parse HEAD) -ne $sha) { throw 'Wrong checkout' }
 ~~~
 
-4. Claude 重新确认 PR 未更新。经用户明确授权后在 PR 发表评论，列出测试 SHA、环境、命令、通过项、未运行项及原因、缺陷复现步骤和预期/实际结果。结论用 PASS、CHANGES REQUESTED 或 BLOCKED。共用 GitHub 账号时以 **[Claude QA]** 和 **[Codex]** 区分评论，不用作者自批代替独立验证。
-5. Codex 读取反馈，在原分支修复并记录新 SHA。Claude 对新版本复测，旧结论仅适用于旧 SHA。主控核对最新结果与必要检查，交负责人验收。合并后更新清单和对应周次的[学习卡](learning/)，按需补充 [ADR](adr/) 和[失败分析](failure-analysis/)。
+4. 验证者 重新确认 PR 未更新。经用户明确授权后在 PR 发表评论，列出测试 SHA、环境、命令、通过项、未运行项及原因、缺陷复现步骤和预期/实际结果。结论用 PASS、CHANGES REQUESTED 或 BLOCKED。共用 GitHub 账号时以 **[Claude QA]** 和 **[Codex]** 区分评论，不用作者自批代替独立验证。
+5. Codex 读取反馈，在原分支修复并记录新 SHA。独立验证者对新版本复测，旧结论仅适用于旧 SHA。主控核对最新结果与必要检查，完成最终验收后交负责人决定合并。合并后更新清单和对应周次的[学习卡](learning/)，按需补充 [ADR](adr/) 和[失败分析](failure-analysis/)。
 
 ## 测试和费用
 
@@ -43,7 +45,7 @@ if ($LASTEXITCODE -ne 0 -or (git rev-parse HEAD) -ne $sha) { throw 'Wrong checko
 
 ### 语料边界
 
-1. 第 6 周结束前先发布工单字段约定（id、正文、引用编号列表、来源定位）和虚构示例。第 7 周由 QA 将引用视作无向边，按连通分量整体分组，近重复工单并入同一组。校验跨集引用为零后再冻结拆分。第 7 周 Claude QA 独立制作保留样本，负责人将最终题目、答案、证据及判分清单保存在开发端无权访问的独立位置。QA 克隆本身不提供权限隔离。公开仓库仅保留匿名 ID、分组计数、版本和整包 SHA-256，不提交可推导答案的生成种子。
+1. 第 6 周结束前先发布工单字段约定（id、正文、引用编号列表、来源定位）和虚构示例。第 7 周由 QA 将引用视作无向边，按连通分量整体分组，近重复工单并入同一组。校验跨集引用为零后再冻结拆分。第 7 周独立 QA 独立制作保留样本，负责人将最终题目、答案、证据及判分清单保存在开发端无权访问的独立位置。QA 克隆本身不提供权限隔离。公开仓库仅保留匿名 ID、分组计数、版本和整包 SHA-256，不提交可推导答案的生成种子。
 2. 第 12 周先固定代码 SHA、配置、模型和评分规则。负责人核对哈希并在隔离环境启封，授权执行者按预算运行四组。只回传审核过的汇总与脱敏失败分析；泄露或用于调参的样本退出盲测并重新划分。
 3. 独立 QA 回归另用原创多页 PDF、多工作表 Excel、嵌套表格、页眉页脚、图片、扫描件、中日文混排和多层引用工单。仅借鉴手册结构。生成器、参数、哈希与样本存放在 QA 工作树外的专用目录，保证克隆干净。使用临时库和索引；离线回放只验证流程，真实 OCR 与模型质量另行验收。这批数据不参与调参或最终评分。
 
