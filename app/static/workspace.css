@@ -12,6 +12,7 @@
 
 .primary-nav a {
   display: inline-flex;
+  white-space: nowrap;
   min-height: 40px;
   align-items: center;
   padding: 0 14px;
@@ -437,6 +438,39 @@
   color: var(--muted);
   font-size: 0.75rem;
   line-height: 1.5;
+}
+
+.dashboard-more {
+  margin-top: 12px;
+  padding: 8px 16px;
+  color: var(--accent-dark);
+  font-weight: 700;
+  background: #eff7f3;
+  border: 1px solid #cde1d7;
+  border-radius: 8px;
+}
+
+.dashboard-more:hover {
+  background: var(--accent-soft);
+}
+
+.dashboard-more:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.dashboard-more[hidden] {
+  display: none;
+}
+
+@media (max-width: 980px) {
+  .topbar {
+    flex-wrap: wrap;
+  }
+
+  .runtime-badge {
+    display: none;
+  }
 }
 
 .dashboard-recent {

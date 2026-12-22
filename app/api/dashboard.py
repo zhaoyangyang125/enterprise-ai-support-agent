@@ -28,9 +28,10 @@ from app.db.models import EvaluationResult, EvaluationRun, Span, Trace
 from app.evaluation.trace_recorder import _TABLES, TraceDatabaseError, _load
 
 _LOGGER = logging.getLogger("uvicorn.error.dashboard")
-RECENT_CASES = 20
 LISTED_BATCHES = 100
 MINIMUM_P95_SAMPLES = 50
+# Raised while a row with a malformed date, JSON value or configuration is being read.
+_DAMAGED_RECORD = (ValueError, TypeError, AttributeError)
 
 router = APIRouter(prefix="/api/dashboard", tags=["dashboard"], dependencies=[Depends(require_trace_admin)])
 
@@ -49,8 +50,11 @@ class BatchSummary(BaseModel):
 
 
 class BatchList(BaseModel):
+    """Damaged batches are counted, so that they neither hide the others nor disappear silently."""
+
     configured: bool
     batches: list[BatchSummary]
+    unreadable: int = 0
 
 
 class Period(BaseModel):
@@ -66,7 +70,7 @@ class Latency(BaseModel):
     minimum_samples: int = MINIMUM_P95_SAMPLES
 
 
-class RecentCase(BaseModel):
+class CaseSummary(BaseModel):
     trace_id: str
     case_id: str
     repetition: int
@@ -77,7 +81,10 @@ class RecentCase(BaseModel):
 
 
 class Dashboard(BaseModel):
-    """Totals are null when any call is unknown, exactly as in the trace detail."""
+    """Totals are null when any call is unknown, exactly as in the trace detail.
+
+    All cases are returned, newest first, so that every number can be traced to its requests.
+    """
 
     batch: BatchSummary
     period: Period | None
@@ -94,7 +101,7 @@ class Dashboard(BaseModel):
     currency: str | None
     known_costs: list[KnownCost]
     unknown_cost_calls: int
-    recent: list[RecentCase]
+    cases: list[CaseSummary]
 
 
 class EvaluationCase(BaseModel):
@@ -124,8 +131,14 @@ def _open_read_only(path: Path) -> Engine:
     if business and path.resolve() == Path(business).resolve():
         raise TraceDatabaseError("the application database holds no evaluation traces")
     address = path.resolve().as_uri() + "?mode=ro"
-    engine = create_engine(
-        "sqlite://", poolclass=NullPool, creator=lambda: sqlite3.connect(address, uri=True, check_same_thread=False))
+
+    def connect() -> sqlite3.Connection:
+        connection = sqlite3.connect(address, uri=True, check_same_thread=False)
+        # One read transaction per connection: a case saved meanwhile must not look like a mismatch.
+        connection.execute("BEGIN")
+        return connection
+
+    engine = create_engine("sqlite://", poolclass=NullPool, creator=connect)
     if set(inspect(engine).get_table_names()) != {table.name for table in _TABLES}:
         raise TraceDatabaseError("not an evaluation database")
     return engine
@@ -137,7 +150,7 @@ def _evaluation_database() -> Iterator[Engine]:
 
     try:
         yield _open_read_only(Path(os.environ["EVALUATION_TRACE_DB"]))
-    except (TraceDatabaseError, SQLAlchemyError, sqlite3.Error, OSError) as error:
+    except (TraceDatabaseError, SQLAlchemyError, sqlite3.Error, OSError, *_DAMAGED_RECORD) as error:
         _LOGGER.error("evaluation_database_unavailable error_type=%s", type(error).__name__)
         raise HTTPException(503, "Evaluation records are unavailable.") from error
 
@@ -163,14 +176,21 @@ def _batch_summary(run: EvaluationRun, cases: int) -> BatchSummary:
 def list_batches() -> BatchList:
     if not _is_configured():
         return BatchList(configured=False, batches=[])
-    count = func.count(EvaluationResult.result_id)
     query = (
-        select(EvaluationRun, count)
+        select(EvaluationRun.run_id, func.count(EvaluationResult.result_id))
         .outerjoin(EvaluationResult, EvaluationResult.run_id == EvaluationRun.run_id)
         .group_by(EvaluationRun.run_id).order_by(EvaluationRun.started_at.desc()).limit(LISTED_BATCHES)
     )
+    batches: list[BatchSummary] = []
+    unreadable = 0
     with _evaluation_database() as engine, Session(engine) as session:
-        return BatchList(configured=True, batches=[_batch_summary(run, cases) for run, cases in session.execute(query)])
+        for run_id, cases in session.execute(query).all():
+            try:
+                batches.append(_batch_summary(session.get_one(EvaluationRun, run_id), cases))
+            except _DAMAGED_RECORD as error:
+                unreadable += 1
+                _LOGGER.error("evaluation_batch_unreadable run_id=%s error_type=%s", run_id, type(error).__name__)
+    return BatchList(configured=True, batches=batches, unreadable=unreadable)
 
 
 @router.get("/batches/{run_id}")
@@ -187,17 +207,18 @@ def get_batch(run_id: str) -> Dashboard:
                 select(func.count(Span.span_id))
                 .join(EvaluationResult, EvaluationResult.trace_id == Span.trace_id)
                 .where(EvaluationResult.run_id == run_id, Span.kind == "model_call", Span.total_tokens.is_not(None)))
-        # Also verifies that every result has its trace and that the details add up to the totals.
-        summary = _load(engine, run_id)
+            # Reconcile against the same read snapshot as the batch metadata and token count.
+            summary = _load(session.connection(), run_id)
+        batch = _batch_summary(run, len(summary["cases"]))
 
     totals: dict[str, Any] = summary["totals"]
-    cases = [RecentCase(**{**{key: item[key] for key in RecentCase.model_fields},
-                           "started_at": _utc(datetime.fromisoformat(item["started_at"]))}) for item in summary["cases"]]
+    cases = [CaseSummary(**{**{key: item[key] for key in CaseSummary.model_fields},
+                            "started_at": _utc(datetime.fromisoformat(item["started_at"]))}) for item in summary["cases"]]
     durations = [case.duration_ms for case in cases]
     costs = totals["known_costs"]
     has_single_total = not totals["unknown_cost_calls"] and len(costs) <= 1
     return Dashboard(
-        batch=_batch_summary(run, len(cases)),
+        batch=batch,
         period=Period(
             start=min(case.started_at for case in cases),
             end=max(case.started_at + timedelta(milliseconds=case.duration_ms) for case in cases),
@@ -217,7 +238,7 @@ def get_batch(run_id: str) -> Dashboard:
         currency=next(iter(costs)) if has_single_total and costs else None,
         known_costs=[KnownCost(currency=currency, amount=amount) for currency, amount in costs.items()],
         unknown_cost_calls=totals["unknown_cost_calls"],
-        recent=cases[::-1][:RECENT_CASES],
+        cases=cases[::-1],
     )
 
 

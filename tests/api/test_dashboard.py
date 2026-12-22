@@ -1,13 +1,15 @@
 """评测仪表盘 API：只读、管理员专用，数字可回查明细。 / Evaluation dashboard API: read-only, administrators only, traceable to details."""
 import hashlib
 import sqlite3
+import threading
 from contextlib import closing
 from datetime import UTC, datetime
 from decimal import Decimal
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
+from sqlalchemy.engine import Engine
 
 from app import tracing
 from app.api.dashboard import nearest_rank_p95
@@ -65,13 +67,13 @@ def test_every_endpoint_requires_an_administrator(client, database) -> None:
 
 def test_missing_configuration_and_empty_database_are_not_errors(client, database, monkeypatch) -> None:
     monkeypatch.delenv("EVALUATION_TRACE_DB")
-    assert client.get("/api/dashboard/batches", headers=ADMIN).json() == {"configured": False, "batches": []}
+    assert client.get("/api/dashboard/batches", headers=ADMIN).json() == {"configured": False, "batches": [], "unreadable": 0}
     assert client.get("/api/dashboard/batches/" + "a" * 32, headers=ADMIN).status_code == 404
 
     monkeypatch.setenv("EVALUATION_TRACE_DB", str(database))
     with record_batch(database, source="prius", dataset_version="v1", dataset_sha256="0" * 64):
         pass
-    assert client.get("/api/dashboard/batches", headers=ADMIN).json() == {"configured": True, "batches": []}
+    assert client.get("/api/dashboard/batches", headers=ADMIN).json() == {"configured": True, "batches": [], "unreadable": 0}
 
 
 def test_batches_are_listed_newest_first_with_their_source(client, database) -> None:
@@ -97,7 +99,7 @@ def test_summary_numbers_can_be_traced_to_the_cases(client, database) -> None:
     assert data["requests"] == 4
     assert data["outcomes"] == {"success": 3, "refusal": 1, "system_error": 0}
     assert data["refusal_rate"] == 0.25
-    assert [item["case_id"] for item in data["recent"]] == ["Q004", "Q003", "Q002", "Q001"]
+    assert [item["case_id"] for item in data["cases"]] == ["Q004", "Q003", "Q002", "Q001"]
     with closing(sqlite3.connect(database)) as db:
         start, = db.execute("SELECT min(started_at) FROM traces").fetchone()
         rows = db.execute("SELECT started_at, duration_ms FROM traces").fetchall()
@@ -105,7 +107,7 @@ def test_summary_numbers_can_be_traced_to_the_cases(client, database) -> None:
     latest = max(datetime.fromisoformat(s).timestamp() + d / 1000 for s, d in rows)
     assert datetime.fromisoformat(data["period"]["end"]).replace(tzinfo=None).timestamp() == pytest.approx(latest, abs=0.002)
 
-    for item in data["recent"]:
+    for item in data["cases"]:
         detail = client.get("/api/dashboard/traces/" + item["trace_id"], headers=ADMIN).json()
         assert detail["evaluation"] == {
             "batch_id": run_id, "source": "prius", "case_id": item["case_id"], "repetition": 1}
@@ -115,11 +117,73 @@ def test_summary_numbers_can_be_traced_to_the_cases(client, database) -> None:
         assert detail["known_total_tokens"] == detail["unknown_token_calls"] == 0
 
 
-def test_recent_list_is_limited_but_totals_cover_the_whole_batch(client, database) -> None:
-    run_id = record(database, [True] * 25)
+def test_every_counted_request_can_be_opened(client, database) -> None:
+    run_id = record(database, [index % 3 != 0 for index in range(25)])
     data = client.get("/api/dashboard/batches/" + run_id, headers=ADMIN).json()
-    assert data["requests"] == 25 and len(data["recent"]) == 20
-    assert data["recent"][0]["case_id"] == "Q025"
+    assert [item["case_id"] for item in data["cases"]] == [f"Q{index:03d}" for index in range(25, 0, -1)]
+    assert data["requests"] == len({item["trace_id"] for item in data["cases"]}) == 25
+    assert sum(item["status"] == "refusal" for item in data["cases"]) == data["outcomes"]["refusal"] == 9
+    oldest = data["cases"][-1]
+    assert client.get("/api/dashboard/traces/" + oldest["trace_id"], headers=ADMIN).json()["evaluation"]["case_id"] == "Q001"
+
+
+@pytest.mark.parametrize("column, value", [
+    ("configuration", "null"), ("configuration", "{broken"), ("configuration", "[1]"), ("started_at", "yesterday"),
+])
+def test_one_damaged_batch_does_not_hide_the_others(client, database, column, value) -> None:
+    good, bad = record(database, [True]), record(database, [True])
+    with closing(sqlite3.connect(database)) as db:
+        db.execute(f"UPDATE evaluation_runs SET {column} = ? WHERE run_id = ?", (value, bad))
+        db.commit()
+    listing = client.get("/api/dashboard/batches", headers=ADMIN)
+    assert listing.status_code == 200
+    assert ([item["run_id"] for item in listing.json()["batches"]], listing.json()["unreadable"]) == ([good], 1)
+    assert client.get("/api/dashboard/batches/" + good, headers=ADMIN).status_code == 200
+    broken = client.get("/api/dashboard/batches/" + bad, headers=ADMIN)
+    assert (broken.status_code, broken.json()) == (503, {"detail": "Evaluation records are unavailable."})
+
+
+@pytest.mark.parametrize("statement", [
+    "UPDATE traces SET started_at = 'yesterday'", "UPDATE spans SET attributes = '{broken'",
+])
+def test_damaged_trace_is_reported_as_unavailable(client, database, statement) -> None:
+    run_id = record(database, [True])
+    trace_id = client.get("/api/dashboard/batches/" + run_id, headers=ADMIN).json()["cases"][0]["trace_id"]
+    with closing(sqlite3.connect(database)) as db:
+        db.execute(statement)
+        db.commit()
+    for path in ("batches/" + run_id, "traces/" + trace_id):
+        response = client.get("/api/dashboard/" + path, headers=ADMIN)
+        assert (response.status_code, response.json()["detail"]) == (503, "Evaluation records are unavailable.")
+
+
+def test_a_batch_being_written_is_read_from_one_snapshot(client, database) -> None:
+    """核对的两次查询之间有新题写入时，不得误报对不上。
+    A case saved between the two queries of the check must not look like a mismatch."""
+    writers = []
+
+    def write_between_queries(connection, cursor, statement, *_):
+        if not writers and statement.startswith("SELECT count(spans.span_id)") and "JSON" in statement:
+            writers.append(threading.Thread(target=add_case))
+            writers[0].start()
+            writers[0].join(timeout=0.5)  # blocked by the open snapshot; saved once it has been released
+
+    def add_case():
+        with batch.case("Q02") as case:
+            case.finish(True, [])
+
+    with record_batch(database, source="prius", dataset_version="v1", dataset_sha256="0" * 64) as batch:
+        batch.start(CONFIG)
+        with batch.case("Q01") as case:
+            case.finish(True, [])
+        event.listen(Engine, "before_cursor_execute", write_between_queries)
+        try:
+            response = client.get("/api/dashboard/batches/" + batch.run_id, headers=ADMIN)
+        finally:
+            event.remove(Engine, "before_cursor_execute", write_between_queries)
+        writers[0].join(timeout=30)
+        assert (response.status_code, response.json().get("requests")) == (200, 1)
+        assert client.get("/api/dashboard/batches/" + batch.run_id, headers=ADMIN).json()["requests"] == 2
 
 
 @pytest.mark.parametrize("count, expected", [(1, 1), (50, 48), (93, 89), (100, 95)])
@@ -218,8 +282,31 @@ def test_unknown_ids_and_inconsistent_records(client, database) -> None:
 
 def test_request_traces_and_evaluation_traces_stay_apart(client, database, isolated_trace_store) -> None:
     run_id = record(database, [True])
-    trace_id = client.get("/api/dashboard/batches/" + run_id, headers=ADMIN).json()["recent"][0]["trace_id"]
+    trace_id = client.get("/api/dashboard/batches/" + run_id, headers=ADMIN).json()["cases"][0]["trace_id"]
     assert client.get("/api/traces/" + trace_id, headers=ADMIN).status_code == 404
     request_id = client.get("/api/dashboard/batches", headers=ADMIN).headers["X-Trace-ID"]
     assert client.get("/api/traces/" + request_id, headers=ADMIN).status_code == 200
     assert client.get("/api/dashboard/traces/" + request_id, headers=ADMIN).status_code == 404
+
+
+def test_batch_snapshot_starts_before_reconciliation(client, database, monkeypatch):
+    from app.api import dashboard
+
+    with closing(sqlite3.connect(database)) as db:
+        db.execute("PRAGMA journal_mode=WAL")
+    load = dashboard._load
+    with record_batch(database, source="prius", dataset_version="v1", dataset_sha256="0" * 64) as batch:
+        batch.start(CONFIG)
+        with batch.case("Q01") as case:
+            case.finish(True, [])
+
+        def append_before_load(bind, run_id):
+            with batch.case("Q02") as case:
+                case.finish(False, [])
+            return load(bind, run_id)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(dashboard, "_load", append_before_load)
+            url = "/api/dashboard/batches/" + batch.run_id
+            assert client.get(url, headers=ADMIN).json()["requests"] == 1
+        assert client.get(url, headers=ADMIN).json()["requests"] == 2

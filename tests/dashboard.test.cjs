@@ -79,7 +79,7 @@ const summary = (overrides = {}) => ({
   outcomes: { success: 75, refusal: 18, system_error: 0 }, refusal_rate: 18 / 93,
   latency: { p95_ms: 412.34, samples: 93, minimum_samples: 50 }, model_calls: 0, total_tokens: 0, known_total_tokens: 0,
   unknown_token_calls: 0, cost_amount: '0', currency: null, known_costs: [], unknown_cost_calls: 0,
-  recent: ['Q02', 'Q01'].map((case_id, position) => ({
+  cases: ['Q02', 'Q01'].map((case_id, position) => ({
     trace_id: `trace-${case_id}`, case_id, repetition: 1, status: position ? 'success' : 'refusal',
     reason: position ? null : 'insufficient_evidence', started_at: '2026-12-22T13:04:00Z', duration_ms: 210.5 })),
   ...overrides,
@@ -92,11 +92,16 @@ const detail = (trace_id) => ({
     duration_ms: 210.5, retry_index: 0, usage_kind: 'none' }],
 });
 
-function server({ batches = [batch(RUN), batch(OLD_RUN, { source: 'hokan' })], data = summary(), configured = true } = {}) {
+const manyCases = (count) => Array.from({ length: count }, (_, index) => ({
+  trace_id: `trace-${count - index}`, case_id: `Q${count - index}`, repetition: 1, status: 'success', reason: null,
+  started_at: '2026-12-22T13:04:00Z', duration_ms: 210.5 }));
+
+function server({
+  batches = [batch(RUN), batch(OLD_RUN, { source: 'hokan' })], data = summary(), configured = true, unreadable = 0 } = {}) {
   const calls = [];
   const fetch = async (url, options) => {
     calls.push({ url, headers: options?.headers });
-    const body = url === '/api/dashboard/batches' ? { configured, batches }
+    const body = url === '/api/dashboard/batches' ? { configured, batches, unreadable }
       : url.startsWith('/api/dashboard/batches/') ? { ...data, batch: { ...data.batch, run_id: url.split('/').at(-1) } }
         : url.startsWith('/api/dashboard/traces/') ? detail(url.split('/').at(-1)) : [];
     return { ok: true, json: async () => body };
@@ -196,7 +201,7 @@ test('未設定・記録なし・空のバッチを区別し、架空の数値�
     [{ configured: false, batches: [] }, /EVALUATION_TRACE_DB/],
     [{ batches: [] }, /評価バッチはまだありません/],
     [{ data: summary({ requests: 0, period: null, refusal_rate: null, outcomes: { success: 0, refusal: 0, system_error: 0 },
-      latency: { p95_ms: null, samples: 0, minimum_samples: 50 }, recent: [] }) }, /記録された問題はありません/],
+      latency: { p95_ms: null, samples: 0, minimum_samples: 50 }, cases: [] }) }, /記録された問題はありません/],
   ]) {
     const { get, show } = harness(server(options).fetch);
     await show('#dashboard');
@@ -269,6 +274,85 @@ test('詳細を直接開いた場合や再読み込み後も、同じバッチ�
   assert.equal(context.window.location.hash, `#dashboard/${OLD_RUN}`);
   assert.equal(dashboardCalls().at(-1), `/api/dashboard/batches/${OLD_RUN}`);
   assert.equal(get('#dashboard-batch').value, OLD_RUN);
+});
+
+test('別のバッチには以前の位置を持ち込まず、上書きもしない', async () => {
+  const { context, get, show, history } = harness(server({ data: summary({ cases: manyCases(2) }) }).fetch);
+  await show(`#dashboard/${OLD_RUN}`);
+  context.window.scrollY = 1367;
+  await caseButtons(get)[1].events.click();
+  context.window.scrollY = 700;
+  await show('#dashboard');
+  assert.equal(get('#dashboard-batch').value, RUN);
+  assert.equal(context.window.scrollY, 0);
+  assert.equal(caseButtons(get).some((button) => button.focused), false);
+
+  context.window.scrollY = 100;
+  await history.back();
+  await settle();
+  await history.back();
+  await settle();
+  assert.equal(get('#dashboard-batch').value, OLD_RUN);
+  assert.equal(context.window.scrollY, 1367);
+  assert.equal(caseButtons(get)[1].focused, true);
+});
+
+test('復元を待つ間に別のバッチを選んだ場合は先頭から表示する', async () => {
+  let failing = true;
+  const { fetch } = server();
+  const { context, get, show, history } = harness(async (url, options) => {
+    if (failing && url === `/api/dashboard/batches/${OLD_RUN}`) return { ok: false, status: 500, json: async () => ({}) };
+    return fetch(url, options);
+  });
+  history.replaceState(null, '', `#dashboard/${OLD_RUN}`);
+  history.pushState({ listPosition: { traceId: 'trace-Q01', batchId: OLD_RUN, top: 1367, left: 0 } }, '',
+    `#dashboard/${OLD_RUN}/trace-Q01`);
+  await context.window.events.hashchange();
+  await history.back();
+  await settle();
+  get('#dashboard-batch').value = RUN;
+  await get('#dashboard-batch').events.change();
+  await settle();
+  assert.equal(context.window.scrollY, 0);
+  assert.equal(caseButtons(get).some((button) => button.focused), false);
+});
+
+test('最近の 20 件の先もすべて開け、戻った時に必要な行まで表示する', async () => {
+  const { fetch } = server({ data: summary({ cases: manyCases(31), requests: 31 }) });
+  const { context, get, show, history } = harness(fetch);
+  await show('#dashboard');
+  const more = () => find(get('#dashboard-content'), (node) => node.className === 'dashboard-more')[0];
+  assert.equal(caseButtons(get).length, 20);
+  assert.ok(flatten(get('#dashboard-content')).includes('最近のリクエスト（新しい順に 20 / 31 件）'));
+  assert.equal(more().textContent, '残り 11 件を表示');
+  more().events.click();
+  assert.equal(caseButtons(get).length, 31);
+  assert.equal(caseButtons(get)[20].focused, true);
+  assert.equal(more().hidden, true);
+  assert.ok(flatten(get('#dashboard-content')).includes('リクエスト（新しい順に全 31 件）'));
+  await caseButtons(get)[30].events.click();
+  assert.equal(context.window.location.hash, `#dashboard/${RUN}/trace-1`);
+
+  // 再読み込み後は 20 件に戻るが、開いていた行が隠れていれば表示して復元する。
+  const reloaded = harness(fetch);
+  reloaded.history.replaceState(null, '', '#dashboard');
+  reloaded.history.pushState({ listPosition: { traceId: 'trace-1', batchId: RUN, top: 1500, left: 0 } }, '',
+    `#dashboard/${RUN}/trace-1`);
+  await reloaded.context.window.events.hashchange();
+  await reloaded.history.back();
+  await settle();
+  assert.equal(caseButtons(reloaded.get)[30].focused, true);
+  assert.equal(reloaded.context.window.scrollY, 1500);
+});
+
+test('読み込めないバッチがあれば件数を示し、他のバッチは表示する', async () => {
+  const { get, show } = harness(server({ unreadable: 2 }).fetch);
+  await show('#dashboard');
+  assert.equal(Object.keys(cards(get)).length, 4);
+  assert.match(get('#dashboard-feedback').textContent, /読み込めないバッチが 2 件/);
+  const empty = harness(server({ batches: [], unreadable: 1 }).fetch);
+  await empty.show('#dashboard');
+  assert.match(empty.get('#dashboard-feedback').textContent, /1 件/);
 });
 
 test('リクエスト履歴とダッシュボードの位置を取り違えない', async () => {
