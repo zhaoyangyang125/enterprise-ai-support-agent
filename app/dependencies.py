@@ -1,6 +1,7 @@
 from typing import Annotated
 from functools import lru_cache
 from pathlib import Path
+from threading import Lock
 import os
 import logging
 
@@ -80,18 +81,55 @@ def get_create_leave_request_tool(
     return CreateLeaveRequestTool(service)
 
 
-@lru_cache
-def get_vector_repository() -> ChromaVectorRepository:
-    """创建并缓存本地持久化 Chroma Repository。 / Creates and caches the local persistent Chroma repository."""
+_vector_repository_lock = Lock()
 
-    return ChromaVectorRepository.persistent(
-        path=Path(os.getenv("RAG_VECTOR_PATH", "chroma_data")),
-        collection_name=os.getenv(
-            "RAG_VECTOR_COLLECTION",
-            "enterprise_documents",
-        ),
-        embedding_provider=build_embedding_provider(),
-    )
+
+def get_vector_repository() -> ChromaVectorRepository:
+    """返回缓存的本地 Chroma Repository；首次创建时互斥。 / Returns the cached local Chroma repository; the first construction is exclusive.
+
+    lru_cache 不阻止并发的首次调用，而 Chroma 在启动完成前就公开实例，因此并发请求会拿到未启动的实例。
+    lru_cache lets concurrent first calls run together, and Chroma exposes its system before it has started.
+    """
+
+    with _vector_repository_lock:
+        return _build_vector_repository()
+
+
+@lru_cache
+def _build_vector_repository() -> ChromaVectorRepository:
+    """创建 Repository；失败不会被缓存。 / Creates the repository; failures are not cached."""
+
+    path = Path(os.getenv("RAG_VECTOR_PATH", "chroma_data"))
+    embedding_provider = build_embedding_provider()
+    try:
+        return ChromaVectorRepository.persistent(
+            path=path,
+            collection_name=os.getenv(
+                "RAG_VECTOR_COLLECTION",
+                "enterprise_documents",
+            ),
+            embedding_provider=embedding_provider,
+        )
+    except Exception:
+        _discard_failed_chroma_start(str(path))
+        raise
+
+
+get_vector_repository.cache_clear = _build_vector_repository.cache_clear
+
+
+def _discard_failed_chroma_start(path: str) -> None:
+    """移除启动失败的 Chroma 实例，使下次调用重新启动。 / Removes a Chroma system whose start failed, so the next call starts afresh.
+
+    Chroma 先登记实例再启动，启动失败时不会移除。没有引用计数说明启动从未完成；已启动的实例保持不变。
+    Chroma registers a system before starting it and keeps it on failure. No reference count means the start never
+    completed; a running system is left alone. Chroma has no public API for this (source checked against chromadb 1.5.2–1.5.9).
+    """
+
+    from chromadb.api.shared_system_client import SharedSystemClient
+
+    if path not in SharedSystemClient._identifier_to_refcount:
+        SharedSystemClient._identifier_to_system.pop(path, None)
 
 
 def build_embedding_provider() -> EmbeddingProvider:
