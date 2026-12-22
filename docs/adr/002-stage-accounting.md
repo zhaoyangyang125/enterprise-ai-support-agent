@@ -12,4 +12,12 @@ HTTP の結果と業務上の結果を分離する。認証ヘッダー不足は
 
 [料金表](../../app/pricing.json) は確認済み単価がないため空で開始する。追加時は version を更新し、rates に provider、model、operation、unit、effective（UTC 日付）、currency、source、単位当たりの per_unit または per_input と per_output を十進文字列で記載する。同一条件は適用日が新しい順に並べる。有効な最初の一致を採用し、当時の単価と版を保存する。テストの単価は架空で本番料金表には入れない。予算の自動停止機能は含まない。
 
-新規 DB は終端状態、HTTP 3 項目の整合性と使用量の非負を CHECK 制約で検証する。既存の Week 01 DB は列の追加不要。create_all は既存テーブルに制約を追加しない。制約検証は新規の一時 DB で実施する。書き込み失敗時の扱いは [ADR 001](001-request-tracing.md) と同じ。
+新規 DB は終端状態、HTTP 3 項目の整合性と使用量の非負を CHECK 制約で検証する。既存の Week 01 DB は列の追加不要。create_all は既存テーブルに制約を追加しない。制約検証は新規の一時 DB で実施する。新規 DB では Span の状態、Trace と Span の所要時間および費用の非負、報告された合計 Token が既知の入力と出力の和以上であることも検証する。
+
+## 一部の使用量が不明な場合
+
+合計とは別に、判明した Token の小計 `known_total_tokens` と未報告件数 `unknown_token_calls` を返す。ページ・回数課金で Token を伴わない呼び出しは対象外とする。報告された 0 は不明と区別する。費用は通貨ごとに `known_costs` にまとめ、金額を十進文字列で返す。金額または通貨が不明な呼び出しは `unknown_cost_calls` に数える。
+
+報告された合計が入力と出力の既知分を下回る場合は、合計と Token 課金量を不明とし、原因と報告値を DB の `attributes.usage_anomaly` に残す。入力と出力は保持し、各数量と対応する単価がそろっていれば費用を計算する。
+
+一括保存が失敗した場合は Trace ごとに再試行し、失敗分を [ADR 001](001-request-tracing.md) に従って記録する。ロックなどの `OperationalError` では待ち時間の増加を避けるため、個別再試行を行わない。

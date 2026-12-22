@@ -168,6 +168,7 @@ class Trace(Base):
             "(method IS NOT NULL AND path IS NOT NULL AND status_code IS NOT NULL)",
             name="ck_trace_http_fields",
         ),
+        CheckConstraint("duration_ms >= 0", name="ck_trace_duration"),
     )
 
     trace_id: Mapped[str] = mapped_column(String(32), primary_key=True)
@@ -190,6 +191,16 @@ class Span(Base):
         CheckConstraint(
             "input_tokens >= 0 AND output_tokens >= 0 AND total_tokens >= 0 AND billed_units >= 0",
             name="ck_span_nonnegative_usage",
+        ),
+        CheckConstraint(
+            "status IN ('success','refusal','permission_denied','system_error')",
+            name="ck_span_outcome",
+        ),
+        CheckConstraint("duration_ms >= 0", name="ck_span_duration"),
+        CheckConstraint("cost_amount >= 0", name="ck_span_cost"),
+        CheckConstraint(
+            "total_tokens >= COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)",
+            name="ck_span_total_tokens",
         ),
         UniqueConstraint("trace_id", "span_id", name="uq_span_trace_and_id"),
         ForeignKeyConstraint(

@@ -62,11 +62,22 @@ class SpanView(TimedRecord):
     usage_kind: str = "none"
 
 
+class KnownCost(BaseModel):
+    currency: str
+    amount: str
+
+
 class TraceDetail(TraceSummary):
+    """Totals are null when any call is unknown; the known subtotals are reported separately."""
+
     spans: list[SpanView]
     total_tokens: int | None
+    known_total_tokens: int
+    unknown_token_calls: int
     cost_amount: Decimal | None
     currency: str | None
+    known_costs: list[KnownCost]
+    unknown_cost_calls: int
 
 
 @router.get("")
@@ -95,14 +106,26 @@ def get_trace(request: Request, trace_id: str) -> TraceDetail:
             spans.append(view)
 
         calls = [s for s in spans if s.kind == "model_call"]
+        # Calls billed by page or search report no tokens by design, so they are not unknown.
         tokens = [s.total_tokens for s in calls if s.billing_unit == "token" or s.total_tokens is not None]
+        known_tokens = [count for count in tokens if count is not None]
+        costs: dict[str, Decimal] = {}
+        unknown_costs = 0
+        for call in calls:
+            if call.cost_amount is None or not call.currency:
+                unknown_costs += 1
+            else:
+                costs[call.currency] = costs.get(call.currency, Decimal(0)) + call.cost_amount
         currencies = {s.currency for s in calls}
         currency = currencies.pop() if len(currencies) == 1 else None
-        known_cost = not calls or (currency and all(s.cost_amount is not None for s in calls))
         return TraceDetail(
             **TraceSummary.model_validate(trace).model_dump(),
             spans=spans,
-            total_tokens=None if None in tokens else sum(tokens),
+            total_tokens=sum(known_tokens) if len(known_tokens) == len(tokens) else None,
+            known_total_tokens=sum(known_tokens),
+            unknown_token_calls=len(tokens) - len(known_tokens),
             currency=currency,
-            cost_amount=sum((s.cost_amount for s in calls), Decimal(0)) if known_cost else None,
+            cost_amount=None if unknown_costs or len(costs) > 1 else sum(costs.values(), Decimal(0)),
+            known_costs=[KnownCost(currency=code, amount=f"{costs[code]:f}") for code in sorted(costs)],
+            unknown_cost_calls=unknown_costs,
         )
