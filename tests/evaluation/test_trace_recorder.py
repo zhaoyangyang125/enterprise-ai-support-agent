@@ -3,6 +3,7 @@ Evaluation traces: collection, isolation and reconciliation, on temporary databa
 import json
 import re
 import sqlite3
+import subprocess
 import sys
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
@@ -12,6 +13,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import sessionmaker
 
 from app import tracing
@@ -80,11 +82,14 @@ def test_each_case_keeps_its_real_stages_date_and_duration(tmp_path) -> None:
         assert by_name["retrieval"][1] == root[0] and by_name["rerank"][1] == by_name["retrieval"][0]
         attributes = json.loads(root[4])
         assert attributes.pop("ranking") == trace_recorder.ranking_digest([chunk("A"), chunk("B")])
+        assert attributes.pop("recorded") == {
+            "spans": 3, "model_calls": 0, "known_total_tokens": 0, "unknown_token_calls": 0, "known_costs": {},
+            "unknown_cost_calls": 0}
         assert attributes == {"batch_id": run_id, "source": "sample", "case_id": case_id, "repetition": 1,
                               "configuration": CONFIG, "position": 0}
     run, = query(path, "SELECT run_id, dataset_version, dataset_sha256, dataset_split, configuration, run_mode, status, finished_at FROM evaluation_runs")
     assert run[:4] == (run_id, "sample:v1", "0" * 64, "development")
-    assert json.loads(run[4]) == CONFIG and run[5:7] == ("offline", "completed") and run[7]
+    assert json.loads(run[4]) == {**CONFIG, "recorded_cases": 2} and run[5:7] == ("offline", "completed") and run[7]
     results = query(path, "SELECT case_id, repetition, status, score, judgment FROM evaluation_results ORDER BY case_id")
     assert results == [("Q01", 1, "success", None, "null"), ("Q02", 1, "refusal", None, "null")] or results == [
         ("Q01", 1, "success", None, None), ("Q02", 1, "refusal", None, None)]
@@ -250,6 +255,148 @@ def test_tampered_batch_fails_reconciliation(tmp_path) -> None:
         load_batch(path, recording.run_id)
 
 
+@pytest.mark.parametrize("statements", [
+    ["DELETE FROM spans WHERE trace_id = '{trace}'", "DELETE FROM traces WHERE trace_id = '{trace}'"],
+    ["DELETE FROM spans WHERE trace_id = '{trace}'"],
+    ["DELETE FROM evaluation_results WHERE trace_id = '{trace}'"],
+])
+def test_missing_records_fail_reconciliation_instead_of_shrinking_the_totals(tmp_path, statements) -> None:
+    path = tmp_path / "evaluation.db"
+    with batch(path) as recording:
+        recording.start(CONFIG)
+        for case_id in ("Q01", "Q02"):
+            with recording.case(case_id) as case:
+                case.finish(True, [])
+    trace_id = recording.summary["cases"][0]["trace_id"]
+    with closing(sqlite3.connect(path)) as db:
+        for statement in statements:
+            db.execute(statement.format(trace=trace_id))
+        db.commit()
+    with pytest.raises(TraceDatabaseError):
+        load_batch(path, recording.run_id)
+    with pytest.raises(TraceDatabaseError):
+        list_batches(path)
+
+
+@pytest.mark.parametrize("statements", [
+    ["DELETE FROM spans WHERE trace_id = '{trace}' AND name = 'retrieval'"],
+    ["DELETE FROM spans WHERE trace_id = '{trace}' AND kind = 'model_call'"],
+    ["UPDATE spans SET total_tokens = 99 WHERE trace_id = '{trace}' AND kind = 'model_call'"],
+    ["UPDATE spans SET cost_amount = '9' WHERE trace_id = '{trace}' AND kind = 'model_call'"],
+    ["UPDATE spans SET total_tokens = NULL WHERE trace_id = '{trace}' AND kind = 'model_call'"],
+    ["DELETE FROM evaluation_results WHERE trace_id = '{trace}'", "DELETE FROM spans WHERE trace_id = '{trace}'",
+     "DELETE FROM traces WHERE trace_id = '{trace}'"],
+])
+def test_later_changes_to_a_finished_batch_are_detected(tmp_path, monkeypatch, statements) -> None:
+    """最后一题连同结果一起删除也必须查出。 / Even a last case removed together with its result must be detected."""
+    monkeypatch.setattr(tracing, "_PRICING", PRICING)
+    path = tmp_path / "evaluation.db"
+    with batch(path) as recording:
+        recording.start(CONFIG)
+        for case_id in ("Q01", "Q02"):
+            with recording.case(case_id) as case:
+                with stage("retrieval"):
+                    pass
+                with model_call("test", "chat", "answer_generation") as call:
+                    call.usage(input_tokens=1, output_tokens=0)
+                case.finish(True, [])
+    assert load_batch(path, recording.run_id)["totals"]["cases"] == 2
+    trace_id = recording.summary["cases"][-1]["trace_id"]
+    with closing(sqlite3.connect(path)) as db:
+        for statement in statements:
+            db.execute(statement.format(trace=trace_id))
+        db.commit()
+    with pytest.raises(TraceDatabaseError):
+        load_batch(path, recording.run_id)
+
+
+def test_expected_totals_do_not_appear_as_configuration(tmp_path) -> None:
+    with batch(tmp_path / "evaluation.db") as recording:
+        recording.start(CONFIG)
+        with recording.case("Q01") as case:
+            case.finish(True, [])
+    assert recording.summary["run"]["configuration"] == CONFIG
+    assert recording.summary["run"]["recorded_cases"] == 1
+
+
+def test_a_running_batch_can_be_read_before_it_is_finished(tmp_path) -> None:
+    path = tmp_path / "evaluation.db"
+    with batch(path) as recording:
+        recording.start(CONFIG)
+        with recording.case("Q01") as case:
+            case.finish(True, [])
+        partial = load_batch(path, recording.run_id)
+        assert (partial["run"]["status"], partial["totals"]["cases"]) == ("running", 1)
+
+
+def test_first_use_by_several_processes_creates_one_database(tmp_path) -> None:
+    code = ("import sys; from app.evaluation.trace_recorder import record_batch\n"
+            "with record_batch(sys.argv[1], source='s', dataset_version='v', dataset_sha256='0' * 64) as batch:\n"
+            "    batch.start({'run_mode': 'offline'})\n"
+            "    with batch.case('Q01') as case:\n"
+            "        case.finish(True, [])\n")
+    path = tmp_path / "evaluation.db"
+    processes = [subprocess.Popen([sys.executable, "-c", code, str(path)], cwd=Path(__file__).parents[2], text=True,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) for _ in range(6)]
+    for process in processes:
+        _, stderr = process.communicate(timeout=120)
+        assert process.returncode == 0, stderr
+    assert len(list_batches(path)["batches"]) == 6
+
+
+def test_table_creation_race_is_retried_but_other_errors_are_not(tmp_path, monkeypatch) -> None:
+    create_all = Base.metadata.create_all
+    attempts = []
+
+    def racing(*args, **kwargs):
+        attempts.append(1)
+        if len(attempts) == 1:
+            create_all(*args, **kwargs)
+            raise OperationalError("CREATE TABLE", {}, Exception("table traces already exists"))
+        return create_all(*args, **kwargs)
+
+    monkeypatch.setattr(Base.metadata, "create_all", racing)
+    with batch(tmp_path / "evaluation.db"):
+        pass
+    assert len(attempts) == 2
+
+    def failing(*args, **kwargs):
+        raise OperationalError("CREATE TABLE", {}, Exception("disk I/O error"))
+
+    monkeypatch.setattr(Base.metadata, "create_all", failing)
+    with pytest.raises(OperationalError, match="disk I/O error"):
+        with batch(tmp_path / "other.db"):
+            pass
+
+
+def test_read_only_database_reports_the_real_error(tmp_path) -> None:
+    path = tmp_path / "evaluation.db"
+    with batch(path):
+        pass
+    path.chmod(0o444)
+    try:
+        with pytest.raises(OperationalError, match="readonly"):
+            with batch(path) as recording:
+                recording.start(CONFIG)
+    finally:
+        path.chmod(0o644)
+
+
+def test_unreadable_file_is_reported_in_one_line(tmp_path, capsys) -> None:
+    path = tmp_path / "notes.txt"
+    path.write_bytes(b"this is not a database" * 100)
+    assert trace_recorder.main([str(path)]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == "" and len(captured.err.splitlines()) == 1
+
+
+def test_access_scope_separates_batches_without_storing_identifiers() -> None:
+    scope = trace_recorder.access_scope({"DOC-B", "DOC-A"})
+    assert scope == trace_recorder.access_scope(["DOC-A", "DOC-B"]) != trace_recorder.access_scope({"DOC-A"})
+    assert re.fullmatch(r"2 documents, [0-9a-f]{16}", scope)
+    assert trace_recorder.access_scope([]).startswith("0 documents, ")
+
+
 def test_recorded_traces_stay_out_of_the_request_history(tmp_path, monkeypatch) -> None:
     path = tmp_path / "evaluation.db"
     with batch(path) as recording:
@@ -328,10 +475,15 @@ def test_question_list_scripts_record_without_changing_their_output(script, demo
         ("Q01", 1), ("Q02", 1), ("Q01", 2), ("Q02", 2)]
     assert summary["totals"]["model_calls"] == 0
     assert summary["run"]["run_mode"] == "offline"
+    script.main(["--csv", str(questions), "--trace-db", "evaluation.db", "--user", "U999"])
+    capsys.readouterr()
+    scopes = [item["run"]["configuration"]["access_scope"] for item in list_batches(tmp_path / "evaluation.db")["batches"]]
+    assert [scope.split(",")[0] for scope in scopes] == ["1 documents", "0 documents"]
+    assert list_batches(tmp_path / "evaluation.db")["ranking_variation"] == []
     stages = {row[0] for row in query(tmp_path / "evaluation.db", "SELECT DISTINCT name FROM spans")}
     assert {"evaluation.case", "authorization", "retrieval", "evidence"} <= stages
     stored = (tmp_path / "evaluation.db").read_bytes()
-    for text in ("private-question-set", "宿泊費", "月面基地", "TravelPolicy", "10,000円"):
+    for text in ("U999", "U001", "private-question-set", "宿泊費", "月面基地", "TravelPolicy", "10,000円"):
         assert text.encode("utf-8") not in stored
 
 
