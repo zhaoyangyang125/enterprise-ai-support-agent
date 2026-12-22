@@ -415,3 +415,92 @@ test("判明したゼロと未報告を区別する", async () => {
   });
   assert.equal(fields["判明分の Token 小計"], "0（ほか不明 1 件）");
 });
+
+// 一覧の応答を一つずつ手動で返す。身份変更や失敗と応答順の組み合わせを確かめるため。
+async function heldLists() {
+  const pending = [];
+  const app = harness((url) => {
+    if (url === "/api/traces") return new Promise((resolve) => pending.push(resolve));
+    const data = url.startsWith("/api/traces/") ? traceFixture : [];
+    return Promise.resolve({ ok: true, json: async () => data });
+  });
+  const settle = () => new Promise(setImmediate);
+  const respond = async (index, ids) => {
+    pending[index](ids
+      ? { ok: true, json: async () => ids.map((trace_id) => ({ ...traceFixture, trace_id })) }
+      : { ok: false, status: 500, json: async () => ({}) });
+    await settle();
+  };
+  const rows = () => app.get("#trace-list").children.map((row) => row.children[0].children[0]?.textContent);
+  const { history } = app.context.window;
+  history.replaceState(null, "", "#request-history");
+  void app.context.window.events.hashchange();
+  await respond(0, ["trace-detail-1"]);
+  app.context.window.scrollY = 1662;
+  await app.get("#trace-list").children[0].children[0].children[0].events.click();
+  await history.back();
+  // 「更新」の応答（1）を待つ間に詳細へ進んで戻り、もう一度取得する（2）。
+  void app.get("#refresh-traces").events.click();
+  app.context.window.scrollY = 0;
+  await history.forward();
+  void history.back();
+  await settle();
+  assert.equal(pending.length, 3);
+  return { ...app, respond, rows, settle };
+}
+
+test("一覧の応答が逆順に届いても、新しい一覧・位置・フォーカスを保つ", async () => {
+  for (const order of [[2, 1], [1, 2]]) {
+    const { context, get, respond, rows } = await heldLists();
+    const lists = { 1: ["old-only"], 2: ["new-only", "trace-detail-1"] };
+    for (const index of order) await respond(index, lists[index]);
+    assert.deepEqual(rows(), lists[2], String(order));
+    const button = get("#trace-list").children[1].children[0].children[0];
+    assert.equal(button.focused, true, String(order));
+    assert.equal(context.window.scrollY, 1662, String(order));
+  }
+});
+
+test("古い一覧の失敗は新しい一覧を消さず、新しい失敗は古い一覧で隠さない", async () => {
+  const first = await heldLists();
+  await first.respond(2, ["trace-detail-1"]);
+  await first.respond(1, null);
+  assert.deepEqual(first.rows(), ["trace-detail-1"]);
+
+  const second = await heldLists();
+  await second.respond(2, null);
+  await second.respond(1, ["old-only"]);
+  assert.deepEqual(second.rows(), [undefined]);
+  assert.ok(flatten(second.get("#trace-list")).some((text) => text.includes("HTTP 500")));
+});
+
+test("戻った直後に更新しても、最新の一覧で位置を復元する", async () => {
+  const pending = [];
+  const { context, get } = harness((url) => url === "/api/traces"
+    ? new Promise((resolve) => pending.push(resolve))
+    : Promise.resolve({ ok: true, json: async () => url.startsWith("/api/traces/") ? traceFixture : [] }));
+  const { history } = context.window;
+  history.replaceState(null, "", "#request-history");
+  history.pushState({ listPosition: { traceId: "trace-detail-1", top: 210, left: 0 } }, "", "#request-history/trace-detail-1");
+  await context.window.events.hashchange();
+  void history.back();
+  void get("#refresh-traces").events.click();
+  for (const resolve of pending) {
+    resolve({ ok: true, json: async () => [traceFixture] });
+    await new Promise(setImmediate);
+  }
+  assert.equal(pending.length, 2);
+  assert.equal(context.window.scrollY, 210);
+  assert.equal(get("#trace-list").children[0].children[0].children[0].focused, true);
+});
+
+test("待機中に身份変更した場合は、どの順の応答も表示しない", async () => {
+  for (const order of [[2, 1], [1, 2]]) {
+    const { context, get, respond, rows } = await heldLists();
+    get("#role-ids").events.input();
+    context.window.scrollY = 5;
+    for (const index of order) await respond(index, ["trace-detail-1"]);
+    assert.deepEqual(rows(), []);
+    assert.equal(context.window.scrollY, 5);
+  }
+});

@@ -20,6 +20,9 @@ let detailGeneration = 0;
 // 詳細を開く直前の一覧の位置。再読み込み後も使えるよう履歴エントリにも保存する。
 let listPosition = null;
 const traceButtons = new Map();
+// 応答の順序に関係なく、最後に始めた一覧の取得だけを表示する。
+let listGeneration = 0;
+let latestListLoad = null;
 const imageDisposers = [];
 let identityGeneration = 0;
 
@@ -400,7 +403,12 @@ async function returnToTraceList() {
   window.scrollTo(0, listPosition.top);
 }
 
-async function loadTraces() {
+function loadTraces() {
+  latestListLoad = fetchTraces(++listGeneration);
+  return latestListLoad;
+}
+
+async function fetchTraces(generation) {
   const requestGeneration = identityGeneration;
   traceButtons.clear();
   traceFeedback.textContent = "";
@@ -414,9 +422,12 @@ async function loadTraces() {
     if (!response.ok) throw new Error(await responseError(response));
     const traces = await response.json();
     if (requestGeneration !== identityGeneration) return;
+    // 待っている側が最新の一覧で位置を復元できるよう、新しい取得の完了を待つ。
+    if (generation !== listGeneration) return latestListLoad;
     renderTraces(Array.isArray(traces) ? traces : []);
   } catch (error) {
     if (requestGeneration !== identityGeneration) return;
+    if (generation !== listGeneration) return latestListLoad;
     const row = createElement("tr");
     const cell = createElement("td", "history-message", (error instanceof TypeError ? "通信に失敗しました。再試行してください。" : error.message) || "履歴を取得できませんでした。");
     cell.colSpan = 7;
