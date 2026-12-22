@@ -14,6 +14,7 @@ Results are for this small hand-written list only; do not read them as general a
 """
 import argparse
 import csv
+import json
 import sys
 from collections import defaultdict
 from pathlib import Path
@@ -88,9 +89,11 @@ def main() -> None:
     ap.add_argument("--user", default="U001")
     ap.add_argument("--verbose", action="store_true")
     ap.add_argument("--sweep", action="store_true", help="evaluate a grid of evidence thresholds on the same search results")
+    ap.add_argument("--search-mode", choices=("exact", "hnsw"), default="exact",
+                    help="exact: reproducible across index rebuilds; hnsw: the approximate search used in production")
     args = ap.parse_args()
 
-    hybrid = get_retrieval_repository(get_vector_repository())
+    hybrid = get_retrieval_repository(get_vector_repository().with_search_mode(args.search_mode))
     results = []
     with SessionFactory() as session:
         auth = AuthorizationService(SqlAlchemyDocumentAccessRepository(session))
@@ -106,6 +109,7 @@ def main() -> None:
                             "evidence": bool(service._select_sufficient_evidence(retrieved)),
                             "top": [(c.page, (c.heading or c.section or "")[:22]) for c in retrieved[:3]]})
 
+    print(f"retrieval config: {json.dumps(hybrid.retrieval_config())}")
     print(f"thresholds: vector>={service._minimum_score}, keyword ratio>={service._minimum_keyword_match_ratio}\n")
     by_lang = defaultdict(list)
     for r in results:

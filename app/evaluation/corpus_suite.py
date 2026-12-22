@@ -18,7 +18,7 @@ from app.evaluation.retrieval import ExpectedSourceLocation, RetrievalEvaluation
 from app.repositories.document_access_repository import SqlAlchemyDocumentAccessRepository
 from app.repositories.document_repository import SqlAlchemyDocumentRepository
 from app.repositories.hybrid_repository import ChromaKeywordRepository, HybridVectorRepository
-from app.repositories.vector_repository import ChromaVectorRepository
+from app.repositories.vector_repository import ChromaVectorRepository, VectorSearchMode
 from app.schemas.rag import IndexedChunk, RetrievedChunk
 from app.services.authorization_service import AuthorizationService
 from app.services.document_service import DocumentService
@@ -208,8 +208,12 @@ def run_corpus_evaluation(
     embedding_provider: EmbeddingProvider | None = None,
     answer_generator: AnswerGenerator | None = None,
     minimum_score: float = 0.25,
+    search_mode: VectorSearchMode = "exact",
 ) -> dict[str, Any]:
-    """Ingest five real files and evaluate retrieval, refusal, ACL, and citations."""
+    """Ingest five real files and evaluate retrieval, refusal, ACL, and citations.
+
+    Exact search keeps results identical across index rebuilds; pass "hnsw" to measure the production default.
+    """
 
     samples_path = Path(samples_directory)
     selected_embedding = embedding_provider or HashEmbeddingProvider()
@@ -222,6 +226,7 @@ def run_corpus_evaluation(
             path=temp / "chroma",
             collection_name="corpus_evaluation",
             embedding_provider=selected_embedding,
+            search_mode=search_mode,
         )
         hybrid = HybridVectorRepository(vector, ChromaKeywordRepository(vector))
         registry = DocumentParserRegistry(
@@ -342,6 +347,7 @@ def run_corpus_evaluation(
                 "embedding_mode": getattr(selected_embedding, "index_identity", "local-hash"),
                 "answer_mode": type(selected_answer).__name__,
                 "minimum_score": minimum_score,
+                "retrieval_config": hybrid.retrieval_config(),
             },
             "vector": _report_values(comparison.vector),
             "hybrid": _report_values(comparison.hybrid),

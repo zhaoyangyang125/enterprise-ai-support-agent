@@ -13,6 +13,7 @@ Results are for this small hand-written list only; do not read them as general a
 """
 import argparse
 import csv
+import json
 import re
 import sys
 from pathlib import Path
@@ -56,9 +57,11 @@ def main() -> None:
     ap.add_argument("--csv", type=Path, default=DEFAULT_CSV)
     ap.add_argument("--user", default="U001")
     ap.add_argument("--verbose", action="store_true")
+    ap.add_argument("--search-mode", choices=("exact", "hnsw"), default="exact",
+                    help="exact: reproducible across index rebuilds; hnsw: the approximate search used in production")
     args = ap.parse_args()
 
-    vector = get_vector_repository()
+    vector = get_vector_repository().with_search_mode(args.search_mode)
     hybrid = get_retrieval_repository(vector)
     rows = list(csv.DictReader(args.csv.open(encoding="utf-8", newline="")))
     results = []
@@ -83,6 +86,7 @@ def main() -> None:
 
     yes = [r for r in results if r["should_answer"] == "yes"]
     no = [r for r in results if r["should_answer"] == "no"]
+    print(f"retrieval config: {json.dumps(hybrid.retrieval_config())}")
     print(f"thresholds: vector>={service._minimum_score}, keyword ratio>={service._minimum_keyword_match_ratio}")
     hits = ", ".join(f"Hit@{k} {sum(1 for r in yes if r['rank'] and r['rank'] <= k)}/{len(yes)}" for k in TOP_K)
     print(f"answerable: {hits}, evidence passed {sum(r['evidence'] for r in yes)}/{len(yes)}, "

@@ -1,11 +1,14 @@
 import math
 import re
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from app.schemas.rag import IndexedChunk, RetrievedChunk, RetrievalFilter
 from app.services.embedding_service import EmbeddingProvider
 from app.services.rag_provider_errors import EmbeddingIndexMismatchError
+
+
+VectorSearchMode = Literal["hnsw", "exact"]
 
 
 class VectorRepository(Protocol):
@@ -135,11 +138,19 @@ def matches_retrieval_scope(
 class ChromaVectorRepository:
     """使用本地持久化 Chroma 实现权限过滤的向量索引和检索。 / Uses local persistent Chroma for authorization-filtered vector indexing and retrieval."""
 
-    def __init__(self, collection: Any, embedding_provider: EmbeddingProvider) -> None:
-        """接收 Chroma collection 和可替换 Embedding Provider。 / Receives a Chroma collection and a replaceable embedding provider."""
+    def __init__(
+        self,
+        collection: Any,
+        embedding_provider: EmbeddingProvider,
+        search_mode: VectorSearchMode = "hnsw",
+    ) -> None:
+        """接收 Chroma collection、Embedding Provider 和检索模式(默认 HNSW 近似检索)。 / Receives a collection, an embedding provider, and the search mode (approximate HNSW by default)."""
 
+        if search_mode not in ("hnsw", "exact"):
+            raise ValueError("search_mode must be hnsw or exact")
         self._collection = collection
         self._embedding_provider = embedding_provider
+        self._search_mode = search_mode
         self._check_embedding_identity()
 
     def _check_embedding_identity(self) -> None:
@@ -172,6 +183,7 @@ class ChromaVectorRepository:
         path: Path | str,
         collection_name: str,
         embedding_provider: EmbeddingProvider,
+        search_mode: VectorSearchMode = "hnsw",
     ) -> "ChromaVectorRepository":
         """创建自动保存到本地目录的 Chroma Repository。 / Creates a Chroma repository that automatically persists to a local directory."""
 
@@ -186,7 +198,25 @@ class ChromaVectorRepository:
             name=collection_name,
             metadata=metadata,
         )
-        return cls(collection, embedding_provider)
+        return cls(collection, embedding_provider, search_mode)
+
+    def with_search_mode(self, search_mode: VectorSearchMode) -> "ChromaVectorRepository":
+        """返回共用同一 collection、只改变检索模式的实例。 / Returns an instance over the same collection with another search mode."""
+
+        return type(self)(self._collection, self._embedding_provider, search_mode)
+
+    def retrieval_config(self) -> dict[str, Any]:
+        """返回可写入评测报告的检索模式和参数。 / Returns the search mode and parameters for evaluation reports."""
+
+        config: dict[str, Any] = {"search_mode": self._search_mode, "distance": "cosine"}
+        if self._search_mode == "exact":
+            config["tie_break"] = "chunk_id"
+            return config
+        hnsw = self._collection.configuration.get("hnsw") or {}
+        config["hnsw"] = {
+            key: hnsw.get(key) for key in ("ef_construction", "ef_search", "max_neighbors")
+        }
+        return config
 
     def upsert_chunks(self, chunks: list[IndexedChunk]) -> None:
         """将 Chunk、Embedding 和 citation metadata 一起写入 Chroma。 / Writes chunks, embeddings, and citation metadata to Chroma together."""
@@ -213,6 +243,8 @@ class ChromaVectorRepository:
 
         if not allowed_document_version_ids:
             return []
+        if self._search_mode == "exact":
+            return self._search_exact(query, allowed_document_version_ids, limit, metadata_filter)
         result = self._collection.query(
             query_embeddings=self._embedding_provider.embed([query]),
             n_results=limit,
@@ -272,6 +304,49 @@ class ChromaVectorRepository:
                 )
             )
         return chunks
+
+    def _search_exact(
+        self,
+        query: str,
+        allowed_document_version_ids: frozenset[str],
+        limit: int,
+        metadata_filter: RetrievalFilter | None,
+    ) -> list[RetrievedChunk]:
+        """逐个计算授权Chunk的余弦距离，截断前按距离和 chunk_id 排序；每次读取全部候选，只适合小规模离线评测。
+        Scores every authorized chunk and sorts by distance then chunk ID before truncation; for small offline evaluations only."""
+
+        if limit <= 0:
+            return []
+        stored = self._collection.get(
+            where=self._build_where(allowed_document_version_ids, metadata_filter),
+            include=["documents", "metadatas", "embeddings"],
+        )
+        query_vector = [float(value) for value in self._embedding_provider.embed([query])[0]]
+        ranked: list[tuple[float, str, int]] = []
+        for index, chunk_id in enumerate(stored["ids"]):
+            if stored["documents"][index] is None or stored["metadatas"][index] is None:
+                continue
+            vector = [float(value) for value in stored["embeddings"][index]]
+            # 舍入掉浮点噪声，让相同内容真正同分。 / Rounds away float noise so equal content truly ties.
+            distance = round(self._cosine_distance(query_vector, vector), 9)
+            ranked.append((distance, chunk_id, index))
+        ranked.sort()
+        return [
+            RetrievedChunk(
+                **self._from_stored_values(
+                    chunk_id, stored["documents"][index], stored["metadatas"][index]
+                ).model_dump(),
+                score=max(0.0, min(1.0, 1.0 - distance)),
+            )
+            for distance, chunk_id, index in ranked[:limit]
+        ]
+
+    @staticmethod
+    def _cosine_distance(left: list[float], right: list[float]) -> float:
+        """计算余弦距离；零向量视为不相关。 / Calculates cosine distance; a zero vector is unrelated."""
+
+        norm = math.hypot(*left) * math.hypot(*right)
+        return 1.0 if norm == 0 else 1.0 - math.sumprod(left, right) / norm
 
     def get_neighbors(
         self,
