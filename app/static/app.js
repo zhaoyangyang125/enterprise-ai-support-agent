@@ -158,7 +158,8 @@ function renderTraces(traces) {
     detailButton.type = "button";
     detailButton.setAttribute("aria-label", `Trace ID ${item.trace_id} の詳細を開く`);
     detailButton.addEventListener("click", () => {
-      window.history.pushState(null, "", `#request-history/${item.trace_id}`);
+      // state は「直前のエントリが一覧」の印も兼ねるため、ここでだけ新しく付ける。
+      window.history.pushState({ listPosition: currentListPosition(item.trace_id) }, "", `#request-history/${item.trace_id}`);
       return updatePageView();
     });
     traceButtons.set(item.trace_id, detailButton);
@@ -386,6 +387,10 @@ function closeTraceDetail() {
   detailFeedback.textContent = "";
 }
 
+function currentListPosition(traceId) {
+  return { traceId, top: window.scrollY || 0, left: historyTable.scrollLeft || 0 };
+}
+
 async function returnToTraceList() {
   // 詳細から始まった場合や再読み込み後は一覧がまだない。
   if (traceButtons.size === 0) await loadTraces();
@@ -397,6 +402,7 @@ async function returnToTraceList() {
 
 async function loadTraces() {
   const requestGeneration = identityGeneration;
+  traceButtons.clear();
   traceFeedback.textContent = "";
   const loading = createElement("tr");
   const loadingCell = createElement("td", "history-message", "履歴を取得しています…");
@@ -617,12 +623,11 @@ function updatePageView() {
   // 一覧の位置は自分で復元する。
   if (window.history) window.history.scrollRestoration = chatView.hidden ? "manual" : "auto";
   if (traceId) {
-    if (historyView.hidden) {
-      listPosition = window.history.state?.listPosition || null;
-    } else {
-      listPosition = { traceId, top: window.scrollY || 0, left: historyTable.scrollLeft || 0 };
-      window.history.replaceState({ listPosition }, "");
-    }
+    const saved = window.history.state?.listPosition;
+    // 読み込み中の一覧には位置がないため、保存済みの値を使う。
+    const listReady = !historyView.hidden && traceButtons.size > 0;
+    listPosition = listReady ? currentListPosition(traceId) : saved || null;
+    if (listReady && saved) window.history.replaceState({ listPosition }, "");
     return openTraceDetail(traceId);
   }
   const returning = !detailView.hidden;

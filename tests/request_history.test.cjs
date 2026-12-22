@@ -239,6 +239,56 @@ test("詳細 URL を直接開いた場合もボタンで一覧へ移動し、詳
   assert.ok(calls.includes("/api/traces"));
 });
 
+test("直接開いた詳細へ一覧から後退しても、戻るボタンはアプリ内の一覧を表示する", async () => {
+  const { context, get, show, history } = await openHistory();
+  await show("#request-history/trace-detail-1");
+  await show("#request-history");
+  context.window.scrollY = 90;
+  await history.back();
+  assert.equal(get("#trace-detail").hidden, false);
+  // 直前の履歴エントリは一覧ではないため、history.back() を使うと一覧から離れてしまう。
+  await get("#back-to-history").events.click();
+  assert.equal(context.window.location.hash, "#request-history");
+  assert.equal(get("#request-history").hidden, false);
+  assert.equal(get("#chat-view").hidden, true);
+  assert.equal(context.window.scrollY, 90);
+});
+
+test("一覧の読み込み中に前進しても、保存済みの位置を上書きしない", async () => {
+  for (const reloadList of [false, true]) {
+    let hold = false;
+    const release = [];
+    const { context, get } = harness(async (url) => {
+      if (url === "/api/traces" && hold) await new Promise((resolve) => release.push(resolve));
+      return { ok: true, json: async () => url === "/api/traces" ? [traceFixture] : url.startsWith("/api/traces/") ? traceFixture : [] };
+    });
+    const { history } = context.window;
+    history.replaceState(null, "", "#request-history");
+    if (reloadList) {
+      // 一覧を表示した後に「更新」を押し、応答を待っている状態。
+      await context.window.events.hashchange();
+      context.window.scrollY = 1662;
+      await get("#trace-list").children[0].children[0].children[0].events.click();
+      await history.back();
+      hold = true;
+      void get("#refresh-traces").events.click();
+    } else {
+      // 詳細を再読み込みした後に一覧へ戻り、応答を待っている状態。
+      history.pushState({ listPosition: { traceId: "trace-detail-1", top: 1662, left: 0 } }, "", "#request-history/trace-detail-1");
+      await context.window.events.hashchange();
+      hold = true;
+      void history.back();
+    }
+    context.window.scrollY = 0;
+    await history.forward();
+    hold = false;
+    await history.back();
+    release.forEach((resolve) => resolve());
+    await new Promise(setImmediate);
+    assert.equal(context.window.scrollY, 1662, `reloadList=${reloadList}`);
+  }
+});
+
 test("身份変更後は URL と一覧位置を消し、前進しても旧ユーザーの詳細を表示しない", async () => {
   let allowed = true;
   const { context, get } = harness(async (url) => allowed
