@@ -27,6 +27,21 @@ function harness(fetch) {
     }
     return nodes.get(selector);
   };
+  // ブラウザー履歴の最小モデル。後退・前進で hash が変われば hashchange を発火する。
+  const entries = [{ hash: '', state: null }];
+  let index = 0;
+  const location = { get hash() { return entries[index].hash; }, set hash(value) { entries[index].hash = value; } };
+  const go = (step) => {
+    const before = location.hash;
+    index = Math.min(entries.length - 1, Math.max(0, index + step));
+    return location.hash === before ? undefined : context.window.events.hashchange();
+  };
+  const history = {
+    get state() { return entries[index].state; }, get length() { return entries.length; },
+    pushState(state, _title, hash) { entries.splice(++index, Infinity, { hash, state }); },
+    replaceState(state, _title, hash = location.hash) { entries[index] = { hash, state }; },
+    back: () => go(-1), forward: () => go(1),
+  };
   const context = vm.createContext({
     document: {
       querySelector: get,
@@ -34,7 +49,7 @@ function harness(fetch) {
       createElement: () => element(),
       createTextNode: (text) => ({ textContent: text }),
     },
-    window: { location: { hash: '' }, events: {}, scrollY: 0, scrollTo(_x, y) { this.scrollY = y; }, addEventListener(name, callback) { this.events[name] = callback; } },
+    window: { location, history, events: {}, scrollY: 0, scrollTo(_x, y) { this.scrollY = y; }, addEventListener(name, callback) { this.events[name] = callback; } },
     navigator: { clipboard: { writeText: async (text) => { context.copied = text; } } },
     fetch,
   });
@@ -135,7 +150,7 @@ test("階層・失敗・再試行・不明とゼロを表示して履歴位置�
   assert.equal(nested[0].children[0].open, true);
   assert.equal(nested[1].children[0].open, true);
   const texts = flatten(get("#trace-detail-content"));
-  for (const expected of ["timeout", "再試行 1", "不明", "対象外", "0", "USD 0.00000000"]) {
+  for (const expected of ["timeout", "再試行 1", "不明", "対象外", "0", "USD 0"]) {
     assert.ok(texts.includes(expected), expected);
   }
   get(".history-table-wrap").scrollLeft = 0;
@@ -147,6 +162,127 @@ test("階層・失敗・再試行・不明とゼロを表示して履歴位置�
   assert.equal(trigger.focused, true);
   assert.equal(get("#trace-list").children, oldRows);
   assert.equal(calls.filter(({url}) => url === "/api/traces").length, 1);
+});
+
+async function openHistory(data = [traceFixture]) {
+  const calls = [];
+  const app = harness(async (url) => {
+    calls.push(url);
+    const trace = data.find((item) => url === `/api/traces/${item.trace_id}`);
+    return { ok: true, json: async () => trace || (url === "/api/traces" ? data : []) };
+  });
+  const show = async (hash) => {
+    app.context.window.history.pushState(null, "", hash);
+    await app.context.window.events.hashchange();
+    await new Promise(setImmediate);
+  };
+  const open = (row) => app.get("#trace-list").children[row].children[0].children[0].events.click();
+  return { ...app, calls, show, open, history: app.context.window.history };
+}
+
+test("詳細は固有の URL を持ち、後退で一覧の位置とフォーカス、前進で詳細に戻る", async () => {
+  const second = { ...traceFixture, trace_id: "trace-detail-2" };
+  const { context, get, calls, show, open, history } = await openHistory([traceFixture, second]);
+  await show("#request-history");
+  context.window.scrollY = 300;
+  get(".history-table-wrap").scrollLeft = 40;
+  await open(1);
+  assert.equal(context.window.location.hash, "#request-history/trace-detail-2");
+  assert.equal(context.window.scrollY, 0);
+
+  await history.back();
+  assert.equal(get("#trace-detail").hidden, true);
+  assert.equal(get("#request-history").hidden, false);
+  assert.equal(context.window.scrollY, 300);
+  assert.equal(get(".history-table-wrap").scrollLeft, 40);
+  assert.equal(get("#trace-list").children[1].children[0].children[0].focused, true);
+  assert.equal(calls.filter((url) => url === "/api/traces").length, 1, "the kept list must not be reloaded");
+
+  context.window.scrollY = 120;
+  await history.forward();
+  assert.equal(get("#trace-detail").hidden, false);
+  assert.ok(flatten(get("#trace-detail-content")).includes("trace-detail-2"));
+  // 画面内のボタンも履歴を戻るため、次の後退で詳細が再表示されない。
+  await get("#back-to-history").events.click();
+  assert.equal(context.window.scrollY, 120);
+  await history.back();
+  assert.equal(get("#trace-detail").hidden, true);
+});
+
+test("再読み込み後も詳細を表示し、戻ると一覧を取得して位置を復元する", async () => {
+  const { context, get, calls, show, history } = await openHistory();
+  // 再読み込みでは画面の状態が失われ、履歴エントリの state だけが残る。
+  history.replaceState(null, "", "#request-history");
+  history.pushState({ listPosition: { traceId: "trace-detail-1", top: 210, left: 15 } }, "", "#request-history/trace-detail-1");
+  await context.window.events.hashchange();
+  assert.equal(get("#chat-view").hidden, true);
+  assert.equal(get("#trace-detail").hidden, false);
+  assert.ok(flatten(get("#trace-detail-content")).includes("trace-detail-1"));
+
+  await get("#back-to-history").events.click();
+  await new Promise(setImmediate);
+  assert.equal(calls.filter((url) => url === "/api/traces").length, 1);
+  assert.equal(context.window.scrollY, 210);
+  assert.equal(get(".history-table-wrap").scrollLeft, 15);
+  assert.equal(get("#trace-list").children[0].children[0].children[0].focused, true);
+});
+
+test("詳細 URL を直接開いた場合もボタンで一覧へ移動し、詳細を履歴に残さない", async () => {
+  const { context, get, calls, show, history } = await openHistory();
+  await show("#request-history/trace-detail-1");
+  assert.equal(get("#trace-detail").hidden, false);
+  const length = history.length;
+  await get("#back-to-history").events.click();
+  assert.equal(context.window.location.hash, "#request-history");
+  assert.equal(history.length, length);
+  assert.equal(get("#request-history").hidden, false);
+  assert.ok(calls.includes("/api/traces"));
+});
+
+test("身份変更後は URL と一覧位置を消し、前進しても旧ユーザーの詳細を表示しない", async () => {
+  let allowed = true;
+  const { context, get } = harness(async (url) => allowed
+    ? { ok: true, json: async () => url === "/api/traces" ? [traceFixture] : url.startsWith("/api/traces/") ? traceFixture : [] }
+    : { ok: false, status: 403, json: async () => ({ detail: "Trace administration permission is required." }) });
+  const { history } = context.window;
+  history.pushState(null, "", "#request-history");
+  await context.window.events.hashchange();
+  const open = () => get("#trace-list").children[0].children[0].children[0].events.click();
+  await open();
+  await history.back();
+  allowed = false;
+  get("#role-ids").events.input();
+  await history.forward();
+  const texts = flatten(get("#trace-detail-content"));
+  assert.equal(texts.includes("trace-detail-1"), false);
+  assert.ok(texts.some((text) => text.includes("ADMIN 権限が必要")));
+
+  get("#role-ids").events.input();
+  assert.equal(context.window.location.hash, "#request-history");
+  assert.equal(history.state, null);
+  assert.equal(get("#trace-detail").hidden, true);
+  assert.equal(get("#trace-list").children.length, 0);
+});
+
+test("再順位付けの段階とモデル呼び出しを別の日本語名で表示する", () => {
+  const { context } = harness(async () => ({ ok: true, json: async () => [] }));
+  const label = (kind) => context.spanCard({ name: "rerank", kind, status: "success", retry_index: 0 }, 1)
+    .children[0].children[0].children[0].textContent;
+  assert.equal(label("stage"), "再順位付け");
+  assert.equal(label("model_call"), "モデルによる再順位付け");
+});
+
+test("数量の末尾ゼロと指数表記を、値を変えずに読みやすくする", () => {
+  const { context } = harness(async () => ({ ok: true, json: async () => [] }));
+  for (const [raw, expected] of [
+    ["120.00000000", "120"], ["0.50000000", "0.5"], ["0E-8", "0"], ["0.00000000", "0"], ["0", "0"], [0, "0"],
+    ["7.5E-8", "0.000000075"], ["1.50e+3", "1500"], ["1E3", "1000"], ["12.345E1", "123.45"], ["1000", "1000"],
+    ["123456789012.12345678", "123456789012.12345678"], [1e-8, "0.00000001"], ["-1.50", "-1.5"], ["n/a", "n/a"],
+  ]) assert.equal(context.formatDecimal(raw), expected, String(raw));
+  assert.equal(context.displayCost("0.01300000", "USD"), "USD 0.013");
+  assert.equal(context.displayCost("7.5E-8", "USD"), "USD 0.000000075");
+  assert.equal(context.displayCost("0E-8", null), "0");
+  assert.equal(context.displayCost(null, "USD"), "不明");
 });
 
 test("詳細取得中に身份変更した場合は旧ユーザーの応答を破棄する", async () => {

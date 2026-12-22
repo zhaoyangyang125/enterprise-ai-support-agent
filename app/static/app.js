@@ -17,7 +17,9 @@ const detailContent = document.querySelector("#trace-detail-content");
 const detailFeedback = document.querySelector("#trace-detail-feedback");
 const historyTable = document.querySelector(".history-table-wrap");
 let detailGeneration = 0;
+// 詳細を開く直前の一覧の位置。再読み込み後も使えるよう履歴エントリにも保存する。
 let listPosition = null;
+const traceButtons = new Map();
 const imageDisposers = [];
 let identityGeneration = 0;
 
@@ -30,10 +32,14 @@ for (const selector of ["#user-id", "#department-id", "#role-ids"]) {
     chatFeed.replaceChildren();
     statusList.replaceChildren();
     traceList.replaceChildren();
-    if (!detailView.hidden) closeTraceDetail(false);
-    detailGeneration += 1;
-    detailContent.replaceChildren();
-    detailFeedback.textContent = "";
+    traceButtons.clear();
+    listPosition = null;
+    if (!detailView.hidden) {
+      historyView.hidden = false;
+      // 旧ユーザーの Trace ID を URL に残さない。
+      window.history.replaceState(null, "", "#request-history");
+    }
+    closeTraceDetail();
     traceFeedback.textContent = "ユーザー設定が変更されました。履歴を更新してください。";
   });
 }
@@ -136,6 +142,7 @@ async function copyTraceId(traceId, feedback = traceFeedback) {
 
 function renderTraces(traces) {
   traceList.replaceChildren();
+  traceButtons.clear();
   if (traces.length === 0) {
     const row = createElement("tr");
     row.append(createElement("td", "history-message", "記録されたリクエストはありません。"));
@@ -150,7 +157,11 @@ function renderTraces(traces) {
     const detailButton = createElement("button", "trace-open-button", item.trace_id);
     detailButton.type = "button";
     detailButton.setAttribute("aria-label", `Trace ID ${item.trace_id} の詳細を開く`);
-    detailButton.addEventListener("click", () => openTraceDetail(item.trace_id, detailButton));
+    detailButton.addEventListener("click", () => {
+      window.history.pushState(null, "", `#request-history/${item.trace_id}`);
+      return updatePageView();
+    });
+    traceButtons.set(item.trace_id, detailButton);
     traceCell.append(detailButton);
     const copyButton = createElement("button", "trace-copy-button", "コピー");
     copyButton.type = "button";
@@ -195,9 +206,22 @@ function displayValue(value, fallback = "不明") {
   return value == null ? fallback : String(value);
 }
 
+// Number に変換すると桁が失われるため、文字列のまま指数を展開し末尾のゼロを除く。
+function formatDecimal(value) {
+  const match = String(value).match(/^(-?)(\d+)(?:\.(\d+))?(?:e([+-]?\d{1,3}))?$/i);
+  if (!match) return String(value);
+  const [, sign, whole, fraction = "", exponent = "0"] = match;
+  const digits = whole + fraction;
+  const point = whole.length + Number(exponent);
+  const integer = digits.slice(0, Math.max(0, point)).padEnd(point, "0").replace(/^0+/, "") || "0";
+  const rest = (point < 0 ? "0".repeat(-point) + digits : digits.slice(point)).replace(/0+$/, "");
+  const text = rest ? `${integer}.${rest}` : integer;
+  return text === "0" ? text : sign + text;
+}
+
 function displayCost(amount, currency) {
   if (amount != null && !currency && Number(amount) === 0) return "0";
-  return amount == null ? "不明" : `${currency || "通貨不明"} ${amount}`;
+  return amount == null ? "不明" : `${currency || "通貨不明"} ${formatDecimal(amount)}`;
 }
 
 function addUsageSummary(fields, result) {
@@ -240,6 +264,7 @@ function spanCard(span, duration) {
     get_leave_balance: "有給残日数の照会", search_document: "文書検索",
     embedding: "ベクトル化", vision: "画像解析", ocr: "文字認識",
   };
+  if (span.kind === "model_call") labels.rerank = "モデルによる再順位付け";
   stage.append(createElement("strong", "", labels[span.name] || span.name),
     createElement("small", "", labels[span.name] ? span.name : span.kind));
   if (span.retry_index > 0) stage.append(createElement("span", "retry-label", `再試行 ${span.retry_index}`));
@@ -267,7 +292,7 @@ function spanCard(span, duration) {
   addTraceField(fields, "出力 Token", displayValue(span.output_tokens, usageFallback));
   addTraceField(fields, "合計 Token", displayValue(span.total_tokens, usageFallback));
   addTraceField(fields, "課金単位", displayValue(span.billing_unit, usageFallback));
-  addTraceField(fields, "課金量", displayValue(span.billed_units, usageFallback));
+  addTraceField(fields, "課金量", span.billed_units == null ? usageFallback : formatDecimal(span.billed_units));
   addTraceField(fields, "費用", span.cost_amount == null ? usageFallback : displayCost(span.cost_amount, span.currency));
   addTraceField(fields, "価格バージョン", displayValue(span.price_version, usageFallback));
   card.append(fields);
@@ -332,12 +357,9 @@ function renderTraceDetail(result) {
   detailContent.replaceChildren(summary, timeline);
 }
 
-async function openTraceDetail(traceId, trigger) {
+async function openTraceDetail(traceId) {
   const generation = ++detailGeneration;
   const identity = identityGeneration;
-  listPosition = {
-    trigger, top: window.scrollY || 0, left: historyTable.scrollLeft || 0,
-  };
   historyView.hidden = true;
   detailView.hidden = false;
   detailFeedback.textContent = "";
@@ -357,18 +379,20 @@ async function openTraceDetail(traceId, trigger) {
   }
 }
 
-function closeTraceDetail(restore = true) {
+function closeTraceDetail() {
   detailGeneration += 1;
   detailView.hidden = true;
   detailContent.replaceChildren();
   detailFeedback.textContent = "";
-  historyView.hidden = false;
-  if (restore && listPosition) {
-    listPosition.trigger.focus({ preventScroll: true });
-    historyTable.scrollLeft = listPosition.left;
-    window.scrollTo?.(0, listPosition.top);
-  }
-  listPosition = null;
+}
+
+async function returnToTraceList() {
+  // 詳細から始まった場合や再読み込み後は一覧がまだない。
+  if (traceButtons.size === 0) await loadTraces();
+  if (!listPosition || historyView.hidden) return;
+  traceButtons.get(listPosition.traceId)?.focus({ preventScroll: true });
+  historyTable.scrollLeft = listPosition.left;
+  window.scrollTo(0, listPosition.top);
 }
 
 async function loadTraces() {
@@ -574,18 +598,37 @@ async function loadDocumentStatuses() {
 document
   .querySelector("#refresh-status")
   .addEventListener("click", loadDocumentStatuses);
-document.querySelector("#back-to-history").addEventListener("click", () => closeTraceDetail());
+document.querySelector("#back-to-history").addEventListener("click", () => {
+  // 一覧から開いた詳細は履歴を戻る。直接開いた詳細には戻り先がないため置き換える。
+  if (window.history.state?.listPosition) return window.history.back();
+  window.history.replaceState(null, "", "#request-history");
+  return updatePageView();
+});
 
 document
   .querySelector("#refresh-traces")
   .addEventListener("click", loadTraces);
 
 function updatePageView() {
-  const showHistory = window.location?.hash === "#request-history";
-  if (!detailView.hidden) closeTraceDetail(false);
-  chatView.hidden = showHistory;
+  const hash = window.location?.hash || "";
+  const traceId = hash.match(/^#request-history\/([\w-]+)$/)?.[1];
+  const showHistory = hash === "#request-history";
+  chatView.hidden = showHistory || Boolean(traceId);
+  // 一覧の位置は自分で復元する。
+  if (window.history) window.history.scrollRestoration = chatView.hidden ? "manual" : "auto";
+  if (traceId) {
+    if (historyView.hidden) {
+      listPosition = window.history.state?.listPosition || null;
+    } else {
+      listPosition = { traceId, top: window.scrollY || 0, left: historyTable.scrollLeft || 0 };
+      window.history.replaceState({ listPosition }, "");
+    }
+    return openTraceDetail(traceId);
+  }
+  const returning = !detailView.hidden;
+  closeTraceDetail();
   historyView.hidden = !showHistory;
-  if (showHistory) void loadTraces();
+  if (showHistory) return returning ? returnToTraceList() : loadTraces();
 }
 
 window.addEventListener("hashchange", updatePageView);

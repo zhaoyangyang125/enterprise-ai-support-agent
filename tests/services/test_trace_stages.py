@@ -70,6 +70,9 @@ def test_actual_rag_stage_tree(chunks, retrieval_reason, evidence_found):
     assert spans["retrieval"].status == "success"
     assert spans["evidence"].reason == (None if evidence_found else "insufficient_evidence")
     assert spans["evidence"].status == ("success" if evidence_found else "refusal")
+    # A refusal must also be visible on the tool span, not only on the evidence stage.
+    assert (spans["search_document"].status, spans["search_document"].reason) == (
+        ("success", None) if evidence_found else ("refusal", "insufficient_evidence"))
     for span in trace.spans:
         assert "private-" not in str((span.name, span.reason, span.attributes, span.evidence_refs))
     assert_durations(trace)
@@ -81,6 +84,7 @@ def test_no_readable_versions_skips_retrieval_and_generation():
         response = make_rag(vector, readable=False).answer("private-question", USER)
     assert not response.evidence_found
     assert [span.name for span in trace.spans] == ["authorization", "evidence"]
+    assert (trace.spans[1].status, trace.spans[1].reason) == ("refusal", "insufficient_evidence")
     vector.search.assert_not_called()
 
 
