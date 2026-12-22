@@ -123,7 +123,7 @@ def _discard_failed_chroma_start(path: str) -> None:
 
     Chroma 先登记实例再启动，启动失败时不会移除。没有引用计数说明启动从未完成；已启动的实例保持不变。
     Chroma registers a system before starting it and keeps it on failure. No reference count means the start never
-    completed; a running system is left alone. Chroma has no public API for this (checked with chromadb 1.5).
+    completed; a running system is left alone. Chroma has no public API for this (source checked against chromadb 1.5.2–1.5.9).
     """
 
     from chromadb.api.shared_system_client import SharedSystemClient
