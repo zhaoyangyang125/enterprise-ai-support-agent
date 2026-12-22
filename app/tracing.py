@@ -85,6 +85,11 @@ class Recording:
         span.total_tokens = _count(total_tokens)
         if span.total_tokens is None and None not in (span.input_tokens, span.output_tokens):
             span.total_tokens = _count(span.input_tokens + span.output_tokens)
+        if span.total_tokens is not None and span.total_tokens < (span.input_tokens or 0) + (span.output_tokens or 0):
+            # A contradictory total is unusable; keep the parts and enough detail to diagnose the provider.
+            span.attributes["usage_anomaly"] = {
+                "reason": "total_below_input_output", "reported_total_tokens": span.total_tokens}
+            span.total_tokens = None
         if billed_units is None and span.billing_unit == "token":
             billed_units = span.total_tokens
         try:

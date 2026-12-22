@@ -200,6 +200,29 @@ function displayCost(amount, currency) {
   return amount == null ? "不明" : `${currency || "通貨不明"} ${amount}`;
 }
 
+function addUsageSummary(fields, result) {
+  addTraceField(fields, "合計 Token", displayValue(result.total_tokens));
+  const unknownTokens = result.unknown_token_calls || 0;
+  if (unknownTokens > 0) {
+    // 判明分は合計ではないため、別の項目に不明件数を添えて表示する。
+    const hasKnownTokens = result.known_total_tokens > 0 ||
+      (result.spans || []).some((span) => span.kind === "model_call" && span.total_tokens === 0);
+    addTraceField(fields, "判明分の Token 小計", hasKnownTokens
+      ? `${result.known_total_tokens}（ほか不明 ${unknownTokens} 件）` : `なし（不明 ${unknownTokens} 件）`);
+  }
+  const costs = result.known_costs || [];
+  const unknownCosts = result.unknown_cost_calls || 0;
+  const amounts = costs.map((cost) => displayCost(cost.amount, cost.currency)).join("、");
+  const mixed = unknownCosts === 0 && costs.length > 1;
+  addTraceField(fields, "合計費用", mixed ? "通貨が異なるため合算なし" : displayCost(result.cost_amount, result.currency));
+  if (unknownCosts > 0) {
+    addTraceField(fields, "判明分の費用小計", amounts
+      ? `${amounts}（ほか不明 ${unknownCosts} 件）` : `なし（不明 ${unknownCosts} 件）`);
+  } else if (mixed) {
+    addTraceField(fields, "通貨別の費用", amounts);
+  }
+}
+
 function addTraceField(list, label, value) {
   const field = createElement("div", "trace-field");
   field.append(createElement("dt", "", label), createElement("dd", "", value));
@@ -266,8 +289,7 @@ function renderTraceDetail(result) {
   const fields = createElement("dl", "trace-metrics");
   addTraceField(fields, "HTTP", displayValue(result.status_code, "—"));
   addTraceField(fields, "処理時間", formatDuration(result.duration_ms));
-  addTraceField(fields, "合計 Token", displayValue(result.total_tokens));
-  addTraceField(fields, "合計費用", displayCost(result.cost_amount, result.currency));
+  addUsageSummary(fields, result);
   addTraceField(fields, "開始時刻（JST）", formatTraceTime(result.started_at));
   if (result.reason) addTraceField(fields, "理由", result.reason);
   summary.append(fields);

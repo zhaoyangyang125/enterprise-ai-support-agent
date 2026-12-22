@@ -168,3 +168,64 @@ test("詳細取得中に身份変更した場合は旧ユーザーの応答を�
   assert.equal(get("#trace-list").children.length, 0);
   assert.match(get("#trace-feedback").textContent, /ユーザー設定が変更/);
 });
+
+async function overviewFields(overrides) {
+  const data = { ...traceFixture, ...overrides };
+  const { context, get } = harness(async (url) => ({
+    ok: true, json: async () => url === "/api/admin/documents" ? [] : url === "/api/traces" ? [data] : data,
+  }));
+  context.window.location.hash = "#request-history";
+  context.window.events.hashchange();
+  await new Promise(setImmediate);
+  await get("#trace-list").children[0].children[0].children[0].events.click();
+  const overview = get("#trace-detail-content").children[0];
+  return Object.fromEntries(overview.children.at(-1).children.map(
+    (field) => field.children.map((node) => node.textContent)));
+}
+
+test("不明な呼び出しがある合計は判明分の小計と不明件数を別に表示する", async () => {
+  const fields = await overviewFields({
+    known_total_tokens: 10, unknown_token_calls: 1,
+    known_costs: [{ currency: "USD", amount: "0.013" }], unknown_cost_calls: 2,
+  });
+  assert.equal(fields["合計 Token"], "不明");
+  assert.equal(fields["判明分の Token 小計"], "10（ほか不明 1 件）");
+  assert.equal(fields["合計費用"], "不明");
+  assert.equal(fields["判明分の費用小計"], "USD 0.013（ほか不明 2 件）");
+});
+
+test("判明分がない場合もゼロを合計のように見せない", async () => {
+  const fields = await overviewFields({
+    known_total_tokens: 0, unknown_token_calls: 2, known_costs: [], unknown_cost_calls: 2,
+  });
+  assert.equal(fields["判明分の Token 小計"], "なし（不明 2 件）");
+  assert.equal(fields["判明分の費用小計"], "なし（不明 2 件）");
+});
+
+test("通貨が異なる費用は合算せず通貨別に表示する", async () => {
+  const fields = await overviewFields({
+    total_tokens: 14, known_total_tokens: 14, unknown_token_calls: 0,
+    known_costs: [{ currency: "JPY", amount: "2" }, { currency: "USD", amount: "0.013" }], unknown_cost_calls: 0,
+  });
+  assert.equal(fields["合計 Token"], "14");
+  assert.equal("判明分の Token 小計" in fields, false);
+  assert.equal(fields["合計費用"], "通貨が異なるため合算なし");
+  assert.equal(fields["通貨別の費用"], "JPY 2、USD 0.013");
+});
+
+test("すべて判明している場合は合計だけを表示する", async () => {
+  const fields = await overviewFields({
+    total_tokens: 10, cost_amount: "0.013", currency: "USD", known_total_tokens: 10, unknown_token_calls: 0,
+    known_costs: [{ currency: "USD", amount: "0.013" }], unknown_cost_calls: 0,
+  });
+  assert.equal(fields["合計費用"], "USD 0.013");
+  assert.equal(Object.keys(fields).some((label) => label.includes("判明分") || label.includes("通貨別")), false);
+});
+
+test("判明したゼロと未報告を区別する", async () => {
+  const fields = await overviewFields({
+    known_total_tokens: 0, unknown_token_calls: 1,
+    spans: [{ kind: "model_call", total_tokens: 0 }, { kind: "model_call", total_tokens: null }],
+  });
+  assert.equal(fields["判明分の Token 小計"], "0（ほか不明 1 件）");
+});

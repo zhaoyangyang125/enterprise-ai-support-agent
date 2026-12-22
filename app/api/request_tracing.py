@@ -7,6 +7,7 @@ from time import perf_counter
 from uuid import uuid4
 
 from fastapi import Request
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import sessionmaker
 from starlette.datastructures import MutableHeaders
 from starlette.responses import PlainTextResponse
@@ -49,10 +50,7 @@ _pending_lock = Lock()
 _pending: dict[sessionmaker, list[tuple[Trace, Capture, Future]]] = {}
 
 
-def _flush_batch(factory: sessionmaker) -> None:
-    # Detaching the batch lets new arrivals schedule the next write.
-    with _pending_lock:
-        batch = _pending.pop(factory)
+def _write(factory: sessionmaker, batch: list[tuple[Trace, Capture, Future]]) -> None:
     try:
         with factory() as session:
             session.add_all(trace for trace, tree, _ in batch)
@@ -78,11 +76,24 @@ def _flush_batch(factory: sessionmaker) -> None:
                     session.add(span)
             session.commit()
     except Exception as error:
+        if len(batch) > 1 and not isinstance(error, OperationalError):
+            # One rejected row must not discard its neighbours. A locked database would fail every retry.
+            for item in batch:
+                _write(factory, [item])
+            return
         for trace, tree, _ in batch:
             _LOGGER.error(
                 "api_trace_persistence_failed trace_id=%s error_type=%s",
                 trace.trace_id, type(error).__name__,
             )
+
+
+def _flush_batch(factory: sessionmaker) -> None:
+    # Detaching the batch lets new arrivals schedule the next write.
+    with _pending_lock:
+        batch = _pending.pop(factory)
+    try:
+        _write(factory, batch)
     finally:
         for _, _, done in batch:
             if done.set_running_or_notify_cancel():
