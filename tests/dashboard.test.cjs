@@ -505,7 +505,7 @@ test('トークン・費用を日付とモデルで集計し、一回ごとの�
   assert.deepEqual(dashboardCalls(), ['/api/dashboard/batches', `/api/dashboard/batches/${RUN}/usage`]);
   assert.equal(get('#dashboard-title').textContent, 'トークン・費用');
   const [rank, chat] = groupsOf(get);
-  assert.deepEqual(heading(rank), ['2026/12/23・ranker', 'other', '1 回', 'Token 0', '費用 JPY 2']);
+  assert.deepEqual(heading(rank), ['2026/12/23・ranker', 'other', '1 回', 'Token 対象外', '費用 JPY 2']);
   assert.deepEqual(heading(chat), ['2026/12/22・chat', 'test', '2 回（うち再試行 1 回）', 'Token 判明分 15（不明 1 件）',
     '費用 判明分 USD 0.00000075（ほか不明 1 件）']);
   const [timeout, retry] = cells(chat);
@@ -514,6 +514,8 @@ test('トークン・費用を日付とモデルで集計し、一回ごとの�
   assert.deepEqual(retry, ['Q01', 'モデルによる回答生成', '再試行 1', '成功', '実測', '10', '5', '15', '15（単位：token）',
     'USD 0.00000075', 'v1', '2026/12/22 22:04:00']);
   assert.equal(cells(rank)[0][1], 'モデルによる再順位付け');
+  // 回数課金の呼び出しは Token を伴わないため、不明とは区別する。
+  assert.deepEqual(cells(rank)[0].slice(4, 9), ['実測', '対象外', '対象外', '対象外', '1（単位：search）']);
   const fields = Object.fromEntries(find(get('#dashboard-content'), (node) => node.className === 'trace-field').map(
     (field) => field.children.map((node) => node.textContent)));
   assert.equal(fields['モデル呼び出し'], '3 回（うち再試行 1 回）');
@@ -576,6 +578,39 @@ test('タブは表示中のバッチを引き継ぎ、選択したバッチも�
   assert.equal(get('#tab-errors').href, `#errors/${OLD_RUN}`);
   await get('#refresh-dashboard').events.click();
   assert.equal(dashboardCalls().at(-1), `/api/dashboard/batches/${OLD_RUN}/usage`);
+});
+
+test('報告された 0 Token は対象外にしない', async () => {
+  const data = usage();
+  Object.assign(data.groups[1], usageTotals({ model_calls: 1, known_token_calls: 1 }),
+    { calls: [modelCall('span-zero', { input_tokens: 0, output_tokens: 0, total_tokens: 0 })] });
+  const { get, show } = harness(boardServer({ usage: data }).fetch);
+  await show('#usage');
+  assert.equal(heading(groupsOf(get)[1])[3], 'Token 0');
+  assert.deepEqual(cells(groupsOf(get)[1])[0].slice(5, 8), ['0', '0', '0']);
+});
+
+test('別のバッチやページへ移る時は、読み込みを待たずに先頭へ戻す', async () => {
+  let hold = false;
+  const { fetch } = boardServer();
+  const { context, get, show, history } = harness((url, options) => hold && url.startsWith('/api/dashboard')
+    ? new Promise(() => {}) : fetch(url, options));
+  await show(`#dashboard/${OLD_RUN}`);
+  await show(`#dashboard/${RUN}`);
+  await show(`#usage/${RUN}`);
+  hold = true;
+  for (const expected of [`#dashboard/${RUN}`, `#dashboard/${OLD_RUN}`]) {
+    context.window.scrollY = 900;
+    void history.back();
+    await settle();
+    assert.equal(context.window.location.hash, expected);
+    assert.equal(context.window.scrollY, 0);
+  }
+  // 更新は同じ一覧の操作なので、位置を変えない。
+  hold = false;
+  context.window.scrollY = 500;
+  await get('#refresh-dashboard').events.click();
+  assert.equal(context.window.scrollY, 500);
 });
 
 test('同じ Trace の複数の行を区別し、開いていた行と折りたたみを復元する', async () => {

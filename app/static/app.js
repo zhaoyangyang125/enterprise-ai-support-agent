@@ -646,7 +646,7 @@ function renderUsage(result) {
     ? "このバッチはモデルを呼び出していません。オフライン評価はローカルのハッシュ Embedding と根拠の提示だけで回答するため、Token と費用は 0 です。"
     : "このバッチにモデル呼び出しの記録はありません。";
   const groups = result.groups.map((group) => {
-    const tokens = group.unknown_token_calls > 0
+    const tokens = group.known_token_calls + group.unknown_token_calls === 0 ? "Token 対象外" : group.unknown_token_calls > 0
       ? `Token 判明分 ${group.known_token_calls > 0 ? group.known_total_tokens : "なし"}（不明 ${group.unknown_token_calls} 件）`
       : `Token ${group.total_tokens}`;
     const [cost, note] = costSummary(group);
@@ -677,7 +677,9 @@ function callsTable(batchId, calls) {
     row.append(cell, ...[stageLabel(call.operation, "model_call"), call.retry_index > 0 ? `再試行 ${call.retry_index}` : "初回"].map(
       (text) => createElement("td", "", text)), outcome, ...[
       { actual: "実測", estimated: "推定" }[call.usage_kind] || "不明",
-      displayValue(call.input_tokens), displayValue(call.output_tokens), displayValue(call.total_tokens),
+      ...[call.input_tokens, call.output_tokens, call.total_tokens].map(
+        // ページや回数で課金する呼び出しは、もともと Token を伴わない。
+        (count) => displayValue(count, call.billing_unit === "token" || call.total_tokens != null ? "不明" : "対象外")),
       `${call.billed_units == null ? "不明" : formatDecimal(call.billed_units)}（単位：${displayValue(call.billing_unit)}）`,
       displayCost(call.cost_amount, call.currency), displayValue(call.price_version), formatTraceTime(call.started_at),
     ].map((text) => createElement("td", "", text)));
@@ -1104,6 +1106,8 @@ function updatePageView() {
   if (!list) return;
   // 残っている一覧が別のバッチなら、取得し直す。
   if (list.loadedBatchId !== list.batchId) list.buttons.clear();
+  // 読み込み中に位置が残ると、差し替えた内容の途中が表示される。
+  if (!returning && boardPages.includes(list)) window.scrollTo(0, 0);
   return returning ? returnToList() : list.load();
 }
 

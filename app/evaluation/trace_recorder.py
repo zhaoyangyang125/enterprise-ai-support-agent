@@ -147,10 +147,7 @@ class BatchRecording:
                 # Only the escaping exception determines the outcome, not a recovered attempt.
                 denied = isinstance(error, PermissionError) or getattr(error, "status_code", None) in (401, 403)
                 status = "permission_denied" if denied else "system_error"
-                reason = "permission_denied" if denied else next(
-                    (span.reason for span in reversed(tree.spans) if span.status == status and span.reason),
-                    "unhandled_exception",
-                )
+                reason = "permission_denied" if denied else tree.failure_reason(error) or "unhandled_exception"
                 self._save(tree, case_id, repetition, case, started_at, perf_counter() - started, status, reason)
                 raise
         seconds = perf_counter() - started

@@ -152,6 +152,7 @@
   .primary-nav {
     width: 100%;
     flex: initial;
+    flex-wrap: wrap;
     gap: 2px;
     margin-left: -10px;
   }
