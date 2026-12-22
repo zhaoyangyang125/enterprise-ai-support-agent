@@ -636,6 +636,10 @@ document
     focusMoved = false;
     return loadTraces();
   });
+window.addEventListener("focusout", ({ target }) => {
+  // ページ内でフォーカスを外した場合だけ、同じ入力欄の再選択を新しい操作として扱う。
+  if (target === focusedElement && document.hasFocus()) focusedElement = null;
+});
 window.addEventListener("focusin", ({ target }) => {
   // ウィンドウを切り替えて戻ると、同じ要素に focusin が再発火する。これは利用者の移動ではない。
   if (target !== focusedElement) focusMoved = true;

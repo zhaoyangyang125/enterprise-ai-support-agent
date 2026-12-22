@@ -581,7 +581,7 @@ test("一覧を待つ間に身份変更した場合は、その後の一覧で�
 });
 
 // 詳細から戻って一覧の応答を待っている状態を作る。focus() はブラウザーの focusin を再現する。
-async function returningToList() {
+async function returningToList(beforeBack) {
   const pending = [];
   const { context, get } = harness((url) => url === "/api/traces"
     ? new Promise((resolve) => pending.push(resolve))
@@ -591,6 +591,7 @@ async function returningToList() {
   history.replaceState(null, "", "#request-history");
   history.pushState({ listPosition: { traceId: "trace-detail-1", top: 1662, left: 30 } }, "", "#request-history/trace-detail-1");
   await context.window.events.hashchange();
+  beforeBack?.(context, get);
   void history.back();
   const respond = async (ok = true) => {
     pending.at(-1)({ ok, status: ok ? 200 : 500, json: async () => ok ? [traceFixture] : {} });
@@ -700,4 +701,27 @@ test("Tab でページの外へ移動した場合も復元せず、他のキー�
   refresh();
   await respond();
   assert.deepEqual(state(), restored);
+});
+
+test("ページ内で一度離れた入力欄を再選択しても一覧にフォーカスを奪われない", async () => {
+  const list = await returningToList(({ window, document }, get) => {
+    document.hasFocus = () => true;
+    const target = get("#user-id");
+    window.events.focusin({ target });
+    window.events.focusout?.({ target });
+  });
+  list.focus();
+  await list.respond();
+  assert.deepEqual(list.state(), untouched);
+});
+
+test("ウィンドウ切り替えによる focusout では復元を取り消さない", async () => {
+  const list = await returningToList();
+  list.refresh();
+  list.context.document.hasFocus = () => false;
+  list.context.window.events.focusout?.({ target: list.context.document.querySelector("#refresh-traces") });
+  list.context.document.hasFocus = () => true;
+  list.focus("#refresh-traces");
+  await list.respond();
+  assert.deepEqual(list.state(), restored);
 });
