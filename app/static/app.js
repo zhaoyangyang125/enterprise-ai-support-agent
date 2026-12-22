@@ -20,6 +20,8 @@ let detailGeneration = 0;
 // 詳細を開く直前の一覧の位置。再読み込み後も使えるよう履歴エントリにも保存する。
 let listPosition = null;
 let restorePending = false;
+// 一覧の表示を求めた後に、利用者がフォーカスを移したかどうか。
+let focusMoved = false;
 const traceButtons = new Map();
 let listGeneration = 0;
 const imageDisposers = [];
@@ -402,9 +404,11 @@ function returnToTraceList() {
 }
 
 // 一覧が表示された時点で一度だけ復元し、その後の更新や遅れた応答では利用者の位置を動かさない。
+// 待つ間に利用者がフォーカスを移していれば、その操作を優先して復元を取りやめる。
 function restoreListPosition() {
   if (!restorePending || !listPosition || historyView.hidden) return;
   restorePending = false;
+  if (focusMoved) return;
   traceButtons.get(listPosition.traceId)?.focus({ preventScroll: true });
   historyTable.scrollLeft = listPosition.left;
   window.scrollTo(0, listPosition.top);
@@ -626,7 +630,12 @@ document.querySelector("#back-to-history").addEventListener("click", () => {
 
 document
   .querySelector("#refresh-traces")
-  .addEventListener("click", loadTraces);
+  .addEventListener("click", () => {
+    // ボタンへのフォーカス移動は、一覧の表示を求める操作の一部とみなす。
+    focusMoved = false;
+    return loadTraces();
+  });
+window.addEventListener("focusin", () => { focusMoved = true; });
 
 function updatePageView() {
   const hash = window.location?.hash || "";
@@ -647,6 +656,7 @@ function updatePageView() {
   const returning = !detailView.hidden;
   closeTraceDetail();
   historyView.hidden = !showHistory;
+  focusMoved = false;
   if (showHistory) return returning ? returnToTraceList() : loadTraces();
 }
 
