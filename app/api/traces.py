@@ -1,15 +1,18 @@
 from datetime import UTC, datetime
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, PlainSerializer, field_validator
 from sqlalchemy import select
 
 from app.auth.context import CurrentUser, get_current_user
 from app.db.models import Span, Trace
 from app.db.session import SessionFactory
-from app.tracing import stage
+from app.tracing import COST_PRECISION, stage
+
+# str() would turn small amounts into exponents such as 7.5E-8.
+Cost = Annotated[Decimal, PlainSerializer(lambda value: f"{value:f}", return_type=str)]
 
 
 def require_trace_admin(user: Annotated[CurrentUser, Depends(get_current_user)]) -> None:
@@ -56,7 +59,7 @@ class SpanView(TimedRecord):
     total_tokens: int | None
     billing_unit: str | None
     billed_units: Decimal | None
-    cost_amount: Decimal | None
+    cost_amount: Cost | None
     currency: str | None
     price_version: str | None
     usage_kind: str = "none"
@@ -74,7 +77,7 @@ class TraceDetail(TraceSummary):
     total_tokens: int | None
     known_total_tokens: int
     unknown_token_calls: int
-    cost_amount: Decimal | None
+    cost_amount: Cost | None
     currency: str | None
     known_costs: list[KnownCost]
     unknown_cost_calls: int
@@ -111,11 +114,12 @@ def get_trace(request: Request, trace_id: str) -> TraceDetail:
         known_tokens = [count for count in tokens if count is not None]
         costs: dict[str, Decimal] = {}
         unknown_costs = 0
-        for call in calls:
-            if call.cost_amount is None or not call.currency:
-                unknown_costs += 1
-            else:
-                costs[call.currency] = costs.get(call.currency, Decimal(0)) + call.cost_amount
+        with localcontext(prec=COST_PRECISION):
+            for call in calls:
+                if call.cost_amount is None or not call.currency:
+                    unknown_costs += 1
+                else:
+                    costs[call.currency] = costs.get(call.currency, Decimal(0)) + call.cost_amount
         currencies = {s.currency for s in calls}
         currency = currencies.pop() if len(currencies) == 1 else None
         return TraceDetail(
@@ -125,7 +129,7 @@ def get_trace(request: Request, trace_id: str) -> TraceDetail:
             known_total_tokens=sum(known_tokens),
             unknown_token_calls=len(tokens) - len(known_tokens),
             currency=currency,
-            cost_amount=None if unknown_costs or len(costs) > 1 else sum(costs.values(), Decimal(0)),
+            cost_amount=None if unknown_costs or len(costs) > 1 else next(iter(costs.values()), Decimal(0)),
             known_costs=[KnownCost(currency=code, amount=f"{costs[code]:f}") for code in sorted(costs)],
             unknown_cost_calls=unknown_costs,
         )

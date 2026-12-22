@@ -1,5 +1,6 @@
 from datetime import date, datetime
 from decimal import Decimal
+from typing import Any
 
 from sqlalchemy import (
     JSON,
@@ -13,9 +14,34 @@ from sqlalchemy import (
     Integer,
     Numeric,
     String,
+    TypeDecorator,
     UniqueConstraint,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+# Text compares greater than any number in SQLite, so "cost_amount >= 0" would accept every string.
+# Requiring a JSON number that starts with a digit rejects negative, empty and malformed amounts.
+COST_CHECK = (
+    "cost_amount IS NULL OR (typeof(cost_amount) = 'text' AND instr(cost_amount, char(0)) = 0 "
+    "AND json_valid(cost_amount) AND cost_amount GLOB '[0-9]*' AND cost_amount NOT GLOB '*[^0-9.]*')"
+)
+
+
+class DecimalText(TypeDecorator[Decimal]):
+    """Stores an exact amount as plain decimal text; also reads floats from databases not yet migrated."""
+
+    impl = String
+    cache_ok = True
+
+    def process_bind_param(self, value: Decimal | None, dialect: Any) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, Decimal) or not value.is_finite():
+            raise ValueError("cost must be a finite Decimal")
+        return f"{value:f}"
+
+    def process_result_value(self, value: Any, dialect: Any) -> Decimal | None:
+        return None if value is None else Decimal(str(value))
 
 
 class Base(DeclarativeBase):
@@ -197,7 +223,7 @@ class Span(Base):
             name="ck_span_outcome",
         ),
         CheckConstraint("duration_ms >= 0", name="ck_span_duration"),
-        CheckConstraint("cost_amount >= 0", name="ck_span_cost"),
+        CheckConstraint(COST_CHECK, name="ck_span_cost"),
         CheckConstraint(
             "total_tokens >= COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)",
             name="ck_span_total_tokens",
@@ -226,7 +252,7 @@ class Span(Base):
     total_tokens: Mapped[int | None] = mapped_column(Integer)
     billing_unit: Mapped[str | None] = mapped_column(String)
     billed_units: Mapped[Decimal | None] = mapped_column(Numeric(20, 8))
-    cost_amount: Mapped[Decimal | None] = mapped_column(Numeric(20, 8))
+    cost_amount: Mapped[Decimal | None] = mapped_column(DecimalText)
     currency: Mapped[str | None] = mapped_column(String(3))
     price_version: Mapped[str | None] = mapped_column(String)
     pricing_rates: Mapped[dict | None] = mapped_column(JSON)

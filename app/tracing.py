@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, localcontext
 from pathlib import Path
 from time import perf_counter
 from uuid import uuid4
@@ -26,6 +26,7 @@ class Capture:
 
 _active: ContextVar[Capture | None] = ContextVar("capture", default=None)
 _parent: ContextVar[str | None] = ContextVar("parent_span", default=None)
+COST_PRECISION = 100
 _PRICING = json.loads(Path(__file__).with_name("pricing.json").read_text(encoding="utf8"))
 
 
@@ -55,11 +56,13 @@ def _price(span: Span) -> None:
         span.price_version = _PRICING["version"]
         span.currency = rate["currency"]
         span.pricing_rates = dict(rate)
-        if "per_unit" in rate and span.billed_units is not None:
-            span.cost_amount = Decimal(rate["per_unit"]) * span.billed_units
-        elif "per_input" in rate and None not in (span.input_tokens, span.output_tokens):
-            span.cost_amount = (Decimal(rate["per_input"]) * span.input_tokens
-                                + Decimal(rate["per_output"]) * span.output_tokens)
+        # The default context rounds to 28 significant digits; per-call rounding would accumulate.
+        with localcontext(prec=COST_PRECISION):
+            if "per_unit" in rate and span.billed_units is not None:
+                span.cost_amount = Decimal(rate["per_unit"]) * span.billed_units
+            elif "per_input" in rate and None not in (span.input_tokens, span.output_tokens):
+                span.cost_amount = (Decimal(rate["per_input"]) * span.input_tokens
+                                    + Decimal(rate["per_output"]) * span.output_tokens)
         return
 
 
