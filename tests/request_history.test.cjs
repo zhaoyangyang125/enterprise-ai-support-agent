@@ -504,3 +504,78 @@ test("待機中に身份変更した場合は、どの順の応答も表示し�
     assert.equal(context.window.scrollY, 5);
   }
 });
+
+test("最新の一覧が表示された時点で一度だけ復元し、遅れた古い応答では何も動かさない", async () => {
+  for (const [interrupt, lateFails] of [["refresh", false], ["refresh", true], ["chat", false], ["error", false]]) {
+    const pending = [];
+    const { context, get } = harness((url) => url === "/api/traces"
+      ? new Promise((resolve, reject) => pending.push({ resolve, reject }))
+      : Promise.resolve({ ok: true, json: async () => url.startsWith("/api/traces/") ? traceFixture : [] }));
+    const settle = () => new Promise(setImmediate);
+    const list = { ok: true, json: async () => [traceFixture] };
+    const { history } = context.window;
+    const button = () => get("#trace-list").children[0].children[0].children[0];
+    const label = `${interrupt} lateFails=${lateFails}`;
+
+    // 再読み込み後の詳細から戻る。最初の取得（0）は遅い。
+    history.replaceState(null, "", "#request-history");
+    history.pushState({ listPosition: { traceId: "trace-detail-1", top: 1662, left: 30 } }, "", "#request-history/trace-detail-1");
+    await context.window.events.hashchange();
+    void history.back();
+    if (interrupt === "chat") {
+      for (const hash of ["#chat", "#request-history"]) {
+        history.pushState(null, "", hash);
+        void context.window.events.hashchange();
+      }
+    } else {
+      void get("#refresh-traces").events.click();
+    }
+    if (interrupt === "error") {
+      // 失敗した場合は、次に成功した一覧で復元する。
+      pending[1].resolve({ ok: false, status: 500, json: async () => ({}) });
+      await settle();
+      void get("#refresh-traces").events.click();
+    }
+    pending.at(-1).resolve(list);
+    await settle();
+    assert.equal(context.window.scrollY, 1662, label);
+    assert.equal(get(".history-table-wrap").scrollLeft, 30, label);
+    assert.equal(button().focused, true, label);
+
+    // 利用者が移動した後に古い応答が届く。
+    button().focused = false;
+    context.window.scrollY = 500;
+    if (lateFails) pending[0].reject(new TypeError("late"));
+    else pending[0].resolve(list);
+    await settle();
+    assert.equal(context.window.scrollY, 500, label);
+    assert.equal(button().focused, false, label);
+
+    // 復元済みなので、通常の更新でも位置とフォーカスを動かさない。
+    void get("#refresh-traces").events.click();
+    pending.at(-1).resolve(list);
+    await settle();
+    assert.equal(context.window.scrollY, 500, label);
+    assert.notEqual(button().focused, true, label);
+  }
+});
+
+test("一覧を待つ間に身份変更した場合は、その後の一覧で旧ユーザーの位置を復元しない", async () => {
+  const pending = [];
+  const { context, get } = harness((url) => url === "/api/traces"
+    ? new Promise((resolve) => pending.push(resolve))
+    : Promise.resolve({ ok: true, json: async () => url.startsWith("/api/traces/") ? traceFixture : [] }));
+  const { history } = context.window;
+  history.replaceState(null, "", "#request-history");
+  history.pushState({ listPosition: { traceId: "trace-detail-1", top: 1662, left: 0 } }, "", "#request-history/trace-detail-1");
+  await context.window.events.hashchange();
+  void history.back();
+  get("#user-id").events.input();
+  void get("#refresh-traces").events.click();
+  for (const resolve of pending.reverse()) {
+    resolve({ ok: true, json: async () => [traceFixture] });
+    await new Promise(setImmediate);
+  }
+  assert.equal(context.window.scrollY, 0);
+  assert.notEqual(get("#trace-list").children[0].children[0].children[0].focused, true);
+});

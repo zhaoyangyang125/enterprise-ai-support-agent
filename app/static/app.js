@@ -19,10 +19,9 @@ const historyTable = document.querySelector(".history-table-wrap");
 let detailGeneration = 0;
 // 詳細を開く直前の一覧の位置。再読み込み後も使えるよう履歴エントリにも保存する。
 let listPosition = null;
+let restorePending = false;
 const traceButtons = new Map();
-// 応答の順序に関係なく、最後に始めた一覧の取得だけを表示する。
 let listGeneration = 0;
-let latestListLoad = null;
 const imageDisposers = [];
 let identityGeneration = 0;
 
@@ -37,6 +36,7 @@ for (const selector of ["#user-id", "#department-id", "#role-ids"]) {
     traceList.replaceChildren();
     traceButtons.clear();
     listPosition = null;
+    restorePending = false;
     if (!detailView.hidden) {
       historyView.hidden = false;
       // 旧ユーザーの Trace ID を URL に残さない。
@@ -394,21 +394,25 @@ function currentListPosition(traceId) {
   return { traceId, top: window.scrollY || 0, left: historyTable.scrollLeft || 0 };
 }
 
-async function returnToTraceList() {
-  // 詳細から始まった場合や再読み込み後は一覧がまだない。
-  if (traceButtons.size === 0) await loadTraces();
-  if (!listPosition || historyView.hidden) return;
+function returnToTraceList() {
+  restorePending = true;
+  // 詳細から始まった場合や再読み込み後は一覧がまだないため、取得後に復元する。
+  if (traceButtons.size === 0) return loadTraces();
+  restoreListPosition();
+}
+
+// 一覧が表示された時点で一度だけ復元し、その後の更新や遅れた応答では利用者の位置を動かさない。
+function restoreListPosition() {
+  if (!restorePending || !listPosition || historyView.hidden) return;
+  restorePending = false;
   traceButtons.get(listPosition.traceId)?.focus({ preventScroll: true });
   historyTable.scrollLeft = listPosition.left;
   window.scrollTo(0, listPosition.top);
 }
 
-function loadTraces() {
-  latestListLoad = fetchTraces(++listGeneration);
-  return latestListLoad;
-}
-
-async function fetchTraces(generation) {
+async function loadTraces() {
+  // 応答の順序に関係なく、最後に始めた取得だけを表示する。
+  const generation = ++listGeneration;
   const requestGeneration = identityGeneration;
   traceButtons.clear();
   traceFeedback.textContent = "";
@@ -421,13 +425,11 @@ async function fetchTraces(generation) {
     const response = await fetch("/api/traces", { headers: authenticationHeaders() });
     if (!response.ok) throw new Error(await responseError(response));
     const traces = await response.json();
-    if (requestGeneration !== identityGeneration) return;
-    // 待っている側が最新の一覧で位置を復元できるよう、新しい取得の完了を待つ。
-    if (generation !== listGeneration) return latestListLoad;
+    if (requestGeneration !== identityGeneration || generation !== listGeneration) return;
     renderTraces(Array.isArray(traces) ? traces : []);
+    restoreListPosition();
   } catch (error) {
-    if (requestGeneration !== identityGeneration) return;
-    if (generation !== listGeneration) return latestListLoad;
+    if (requestGeneration !== identityGeneration || generation !== listGeneration) return;
     const row = createElement("tr");
     const cell = createElement("td", "history-message", (error instanceof TypeError ? "通信に失敗しました。再試行してください。" : error.message) || "履歴を取得できませんでした。");
     cell.colSpan = 7;
@@ -634,6 +636,7 @@ function updatePageView() {
   // 一覧の位置は自分で復元する。
   if (window.history) window.history.scrollRestoration = chatView.hidden ? "manual" : "auto";
   if (traceId) {
+    restorePending = false;
     const saved = window.history.state?.listPosition;
     // 読み込み中の一覧には位置がないため、保存済みの値を使う。
     const listReady = !historyView.hidden && traceButtons.size > 0;

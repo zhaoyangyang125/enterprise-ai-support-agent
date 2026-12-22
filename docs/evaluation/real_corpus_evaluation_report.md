@@ -140,8 +140,11 @@ exact是逐个比较的精确检索，用于小规模离线回归；正式应用
 |---|---|---|
 | `scripts.run_corpus_evaluation` | 指定不要 | Python から `run_corpus_evaluation(search_mode="hnsw")` |
 | `scripts.eval_toyota`、`scripts/eval_hokan.py` | 指定不要 | `--search-mode hnsw` |
+| `app.evaluation.real_provider_suite`（有料 API。明示的に有効にした場合のみ実行） | 指定不要 | 切り替え用の引数なし |
 
-HNSW の値は一回の測定では判断せず、インデックスを作り直して複数回測る。使った設定は `run_corpus_evaluation` では JSON の `dataset.retrieval_config`、他の二つでは先頭行の `retrieval config` に出力される。
+`real_provider_suite` は内部で `run_corpus_evaluation` を使うため、今後の実行は exact になる。過去の HNSW の値とそのまま比べない。
+
+HNSW の値は一回の測定では判断せず、インデックスを作り直して複数回測る。使った設定は `run_corpus_evaluation` と `real_provider_suite` では JSON の `dataset.retrieval_config`、`eval_toyota` と `eval_hokan` では先頭行の `retrieval config` に出力される。
 
 | 設定 | 値 | 意味 |
 |---|---|---|
@@ -153,7 +156,7 @@ HNSW の値は一回の測定では判断せず、インデックスを作り直
 | `minimum_vector_score` | 0.15 | これ未満のベクトル候補を統合前に除外 |
 | `reranker`、`rerank_candidates` | 既定は `null` | 再順位付けの方式と候補数 |
 
-このレポートの第1〜6節と README の指標は、exact の導入前に HNSW で測定した当時の記録であり、書き換えていない。
+このレポートの冒頭から第6節まで（2026-09-22 の再測定と 2026-09-26 の千問の結果を含む）と README の指標は、exact の導入前に HNSW で測定した当時の記録であり、書き換えていない。
 
 ## 8. 全体回帰テスト
 
