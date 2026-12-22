@@ -1,6 +1,6 @@
 # Week 02｜一次超时，最后为什么还能成功？
 
-**本周成果**　从「リクエスト履歴」打开一个 Trace，沿父子关系找到模型调用。离线测试让第一次调用超时、第二次成功，验证失败原因、重试序号和总量，真实账单核对及独立 QA 待完成。
+**本周成果**　从「リクエスト履歴」打开一个 Trace，沿父子关系找到模型调用。离线测试让第一次调用超时、第二次成功，验证失败原因、重试序号和总量，[独立 QA 已通过](https://github.com/zhaoyangyang125/enterprise-ai-support-agent/pull/18#issuecomment-7879938542)。真实账单尚未核对。
 
 **关键代码**　[中间件](../../app/api/request_tracing.py) 调用 [capture、stage 和 model_call](../../app/tracing.py) 建立请求上下文。[DashScope](../../app/services/dashscope_rag_providers.py) 每次尝试单独计时。[get_trace](../../app/api/traces.py) 汇总用量，[renderTraceDetail](../../app/static/app.js) 显示执行树。
 
