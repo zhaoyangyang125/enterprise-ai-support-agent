@@ -22,6 +22,7 @@
       </div>
       <nav class="primary-nav" aria-label="メインナビゲーション" lang="ja">
         <a href="#chat">AIチャット</a>
+        <a href="#dashboard">ダッシュボード</a>
         <a href="#request-history">リクエスト履歴</a>
       </nav>
       <div class="runtime-badge">
@@ -47,6 +48,26 @@
         Roles
         <input id="role-ids" value="EMPLOYEE,ADMIN" autocomplete="off" />
       </label>
+    </section>
+
+    <section id="dashboard" class="panel history-panel page-view" aria-labelledby="dashboard-title" lang="ja" hidden>
+      <div class="panel-header">
+        <div>
+          <p class="section-kicker">運用・評価</p>
+          <h2 id="dashboard-title">ダッシュボード</h2>
+          <p class="history-description">記録済みの評価バッチを選び、集計と一問ごとの実行記録を確認できます。</p>
+        </div>
+        <div class="history-actions">
+          <span class="admin-chip">ADMIN</span>
+          <button id="refresh-dashboard" class="icon-button" type="button">更新</button>
+        </div>
+      </div>
+      <div class="dashboard-picker">
+        <label for="dashboard-batch">評価バッチ</label>
+        <select id="dashboard-batch"></select>
+      </div>
+      <div id="dashboard-content" class="dashboard-content" aria-live="polite"></div>
+      <p id="dashboard-feedback" class="history-feedback" role="status"></p>
     </section>
 
     <section id="request-history" class="panel history-panel page-view" aria-labelledby="history-title" lang="ja" hidden>

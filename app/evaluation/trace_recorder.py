@@ -32,7 +32,7 @@ from app.schemas.rag import RetrievedChunk
 from app.tracing import COST_PRECISION, Capture, capture
 
 APPROACH = "rag-hybrid"
-_TABLES = [model.__table__ for model in (Trace, Span, EvaluationRun, EvaluationResult)]
+EVALUATION_TABLES = [model.__table__ for model in (Trace, Span, EvaluationRun, EvaluationResult)]
 _CASE_ID = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 
 
@@ -178,7 +178,7 @@ class BatchRecording:
         """从数据库读回，与运行时实际采集的数量核对。 / Reads the batch back and compares it with what was collected."""
         if self._configuration is None:
             return
-        summary = _load(self._engine, self.run_id)
+        summary = load_batch_from_engine(self._engine, self.run_id)
         stored = [(item["case_id"], item["repetition"], item["spans"]) for item in summary["cases"]]
         if sorted(stored) != sorted(self._recorded):
             raise TraceDatabaseError("saved cases differ from the cases that were run")
@@ -212,7 +212,7 @@ def load_batch(path: Path | str, run_id: str) -> dict[str, Any]:
     """返回批次汇总和逐题明细；两者对不上时报错。 / Returns batch totals and per-question details, or fails if they disagree."""
     engine = _open(Path(path), create=False)
     try:
-        return _load(engine, run_id)
+        return load_batch_from_engine(engine, run_id)
     finally:
         engine.dispose()
 
@@ -227,29 +227,31 @@ def _open(path: Path, create: bool) -> Engine:
     engine = create_engine(URL.create("sqlite", database=str(path.resolve())))
     try:
         if path.exists():
-            foreign = set(inspect(engine).get_table_names()) - {table.name for table in _TABLES}
+            foreign = set(inspect(engine).get_table_names()) - {table.name for table in EVALUATION_TABLES}
             if foreign:
                 raise TraceDatabaseError(f"not an evaluation database (found table {sorted(foreign)[0]})")
         if create:
-            Base.metadata.create_all(engine, tables=_TABLES)
+            Base.metadata.create_all(engine, tables=EVALUATION_TABLES)
     except BaseException:
         engine.dispose()
         raise
     return engine
 
 
-def _load(engine: Engine, run_id: str) -> dict[str, Any]:
+def load_batch_from_engine(engine: Engine, run_id: str) -> dict[str, Any]:
     with Session(engine) as session:
         run = session.get(EvaluationRun, run_id)
         if run is None:
             raise TraceDatabaseError(f"batch not found: {run_id}")
         rows = session.execute(
-            select(EvaluationResult, Trace).join(Trace, Trace.trace_id == EvaluationResult.trace_id)
+            select(EvaluationResult, Trace).outerjoin(Trace, Trace.trace_id == EvaluationResult.trace_id)
             .where(EvaluationResult.run_id == run_id).order_by(Trace.started_at)).all()
         cases: list[dict[str, Any]] = []
         all_calls: list[Span] = []
         span_count = 0
         for result, trace in rows:
+            if trace is None:
+                raise TraceDatabaseError(f"missing trace for case {result.case_id}")
             spans = session.scalars(select(Span).where(Span.trace_id == trace.trace_id)).all()
             roots = [span for span in spans if span.parent_span_id is None]
             identity = (roots[0].attributes or {}) if len(roots) == 1 else {}
@@ -300,7 +302,7 @@ def list_batches(path: Path | str) -> dict[str, Any]:
     try:
         with Session(engine) as session:
             run_ids = session.scalars(select(EvaluationRun.run_id).order_by(EvaluationRun.started_at)).all()
-        batches = [_load(engine, run_id) for run_id in run_ids]
+        batches = [load_batch_from_engine(engine, run_id) for run_id in run_ids]
     finally:
         engine.dispose()
     groups: dict[str, list[dict[str, Any]]] = {}
@@ -333,13 +335,13 @@ def _usage(calls: list[Span]) -> dict[str, Any]:
                 unknown_costs += 1
             else:
                 costs[call.currency] = costs.get(call.currency, Decimal(0)) + call.cost_amount
-    return {"model_calls": len(calls), "known_total_tokens": sum(known), "unknown_token_calls": len(tokens) - len(known),
+    return {"model_calls": len(calls), "known_token_calls": len(known), "known_total_tokens": sum(known), "unknown_token_calls": len(tokens) - len(known),
             "known_costs": {code: f"{costs[code]:f}" for code in sorted(costs)}, "unknown_cost_calls": unknown_costs}
 
 
 def _check_totals(cases: list[dict[str, Any]], totals: dict[str, Any]) -> None:
     """汇总由全部调用直接计算，再与逐题明细之和核对。 / Totals come from all calls; they must equal the sum of the details."""
-    for key in ("spans", "model_calls", "known_total_tokens", "unknown_token_calls", "unknown_cost_calls"):
+    for key in ("spans", "model_calls", "known_token_calls", "known_total_tokens", "unknown_token_calls", "unknown_cost_calls"):
         if sum(item[key] for item in cases) != totals[key]:
             raise TraceDatabaseError(f"details do not add up to the total: {key}")
     with localcontext(prec=COST_PRECISION):
