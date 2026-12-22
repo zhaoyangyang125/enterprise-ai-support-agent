@@ -22,6 +22,21 @@ class Capture:
     trace_id: str
     root_id: str = field(default_factory=lambda: uuid4().hex)
     spans: list[Span] = field(default_factory=list)
+    failures: list[tuple[Exception, Span]] = field(default_factory=list)
+
+    def failure_reason(self, error: BaseException | None) -> str | None:
+        """The reason recorded where this error, or the error behind it, was first seen.
+
+        An attempt that recovered raised a different error, so it is never mistaken for the final cause.
+        """
+        seen: list[BaseException] = []
+        while error is not None and error not in seen:
+            for failed, span in self.failures:
+                if failed is error and span.status != "success" and span.reason:
+                    return span.reason
+            seen.append(error)
+            error = error.__cause__ or (None if error.__suppress_context__ else error.__context__)
+        return None
 
 
 _active: ContextVar[Capture | None] = ContextVar("capture", default=None)
@@ -140,6 +155,7 @@ def stage(name: str, *, kind: str = "stage"):
     except Exception as error:
         if span.reason is None:
             recording.fail(_reason(error, span))
+        tree.failures.append((error, span))
         raise
     finally:
         span.duration_ms = (perf_counter() - start) * 1000

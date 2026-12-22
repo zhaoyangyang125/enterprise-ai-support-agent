@@ -143,10 +143,12 @@ class BatchRecording:
                 yield case
                 if case.evidence_found is None:
                     raise RuntimeError("finish() was not called for this case")
-            except BaseException:
-                reasons = [span.reason for span in tree.spans if span.status == "system_error" and span.reason]
-                self._save(tree, case_id, repetition, case, started_at, perf_counter() - started,
-                           "system_error", reasons[-1] if reasons else "unhandled_exception")
+            except BaseException as error:
+                # Only the escaping exception determines the outcome, not a recovered attempt.
+                denied = isinstance(error, PermissionError) or getattr(error, "status_code", None) in (401, 403)
+                status = "permission_denied" if denied else "system_error"
+                reason = "permission_denied" if denied else tree.failure_reason(error) or "unhandled_exception"
+                self._save(tree, case_id, repetition, case, started_at, perf_counter() - started, status, reason)
                 raise
         seconds = perf_counter() - started
         if case.evidence_found:
@@ -315,7 +317,7 @@ def _load(engine: Engine, run_id: str) -> dict[str, Any]:
         if expected != len(cases):
             raise TraceDatabaseError(f"the batch recorded {expected} cases but {len(cases)} remain")
         outcomes = {status: sum(item["status"] == status for item in cases)
-                    for status in ("success", "refusal", "system_error")}
+                    for status in ("success", "refusal", "permission_denied", "system_error")}
         totals = {"cases": len(cases), "outcomes": outcomes, "spans": span_count, **_usage(all_calls)}
         _check_totals(cases, totals)
         return {
