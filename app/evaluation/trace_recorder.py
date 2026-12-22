@@ -13,17 +13,18 @@ import json
 import re
 import subprocess
 import sys
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from decimal import Decimal, localcontext
 from pathlib import Path
-from time import perf_counter
+from time import perf_counter, sleep
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import create_engine, inspect, select
+from sqlalchemy import create_engine, func, inspect, select
 from sqlalchemy.engine import URL, Engine, make_url
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.db import session as app_session
@@ -32,8 +33,10 @@ from app.schemas.rag import RetrievedChunk
 from app.tracing import COST_PRECISION, Capture, capture
 
 APPROACH = "rag-hybrid"
-EVALUATION_TABLES = [model.__table__ for model in (Trace, Span, EvaluationRun, EvaluationResult)]
+_TABLES = [model.__table__ for model in (Trace, Span, EvaluationRun, EvaluationResult)]
 _CASE_ID = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+# Stored with the configuration of a closed batch, so that a case removed later is noticed.
+_RECORDED_CASES = "recorded_cases"
 
 
 class TraceDatabaseError(RuntimeError):
@@ -61,6 +64,13 @@ class RetrievalProbe:
 def ranking_digest(chunks: list[RetrievedChunk]) -> str:
     """检索结果顺序的摘要，用于比较重复运行。 / A digest of the result order, for comparing repetitions."""
     return hashlib.sha256("\n".join(chunk.chunk_id for chunk in chunks).encode()).hexdigest()[:16]
+
+
+def access_scope(document_version_ids: Iterable[str]) -> str:
+    """可读文档范围的摘要；范围不同的批次不能互相比较，且不保存用户或文档标识。
+    A digest of the readable documents. Batches with different scopes are not comparable; no identifier is stored."""
+    ids = sorted(document_version_ids)
+    return f"{len(ids)} documents, {hashlib.sha256(chr(10).join(ids).encode()).hexdigest()[:16]}"
 
 
 def text_file_sha256(path: Path) -> str:
@@ -112,12 +122,12 @@ class BatchRecording:
             if configuration != self._configuration:
                 raise ValueError("one batch cannot mix configurations")
             return
-        self._configuration = configuration
         with Session(self._engine) as session:
             session.add(EvaluationRun(
                 run_id=self.run_id, **self._dataset, configuration=configuration, code_version=_code_version(),
                 run_mode=configuration.get("run_mode", "offline"), status="running", started_at=datetime.now(UTC)))
             session.commit()
+        self._configuration = configuration
 
     @contextmanager
     def case(self, case_id: str, repetition: int = 1) -> Iterator[CaseRecording]:
@@ -148,12 +158,15 @@ class BatchRecording:
               seconds: float, status: str, reason: str | None) -> None:
         common = {"trace_id": tree.trace_id, "status": status, "reason": reason, "started_at": started_at,
                   "duration_ms": seconds * 1000}
+        calls = [span for span in tree.spans if span.kind == "model_call"]
         with Session(self._engine) as session:
             session.add(Trace(**common))
             session.flush()
             session.add(Span(**common, span_id=tree.root_id, name="evaluation.case", kind="evaluation", attributes={
                 "batch_id": self.run_id, "source": self._source, "case_id": case_id, "repetition": repetition,
-                "configuration": self._configuration, "ranking": case.ranking, "position": 0}))
+                "configuration": self._configuration, "ranking": case.ranking, "position": 0,
+                # What was really collected; reading compares the stored spans with it.
+                "recorded": {"spans": len(tree.spans) + 1, **_usage(calls)}}))
             session.flush()
             # Parents are appended before their children, as in request tracing.
             for position, span in enumerate(tree.spans, start=1):
@@ -172,13 +185,14 @@ class BatchRecording:
         with Session(self._engine) as session:
             run = session.get_one(EvaluationRun, self.run_id)
             run.status, run.finished_at = status, datetime.now(UTC)
+            run.configuration = {**run.configuration, _RECORDED_CASES: len(self._recorded)}
             session.commit()
 
     def reconcile(self) -> None:
         """从数据库读回，与运行时实际采集的数量核对。 / Reads the batch back and compares it with what was collected."""
         if self._configuration is None:
             return
-        summary = load_batch_from_engine(self._engine, self.run_id)
+        summary = _load(self._engine, self.run_id)
         stored = [(item["case_id"], item["repetition"], item["spans"]) for item in summary["cases"]]
         if sorted(stored) != sorted(self._recorded):
             raise TraceDatabaseError("saved cases differ from the cases that were run")
@@ -199,11 +213,13 @@ def record_batch(path: Path | str | None, *, source: str, dataset_version: str,
             yield recording
             recording.reconcile()
         except BaseException:
-            recording.close("failed")
+            # A database that is locked or read-only must not hide the error that ended the batch.
+            with suppress(SQLAlchemyError):
+                recording.close("failed")
             raise
         recording.close("completed")
         if recording.summary is not None:
-            recording.summary["run"]["status"] = "completed"
+            recording.summary = _load(engine, recording.run_id)
     finally:
         engine.dispose()
 
@@ -212,7 +228,7 @@ def load_batch(path: Path | str, run_id: str) -> dict[str, Any]:
     """返回批次汇总和逐题明细；两者对不上时报错。 / Returns batch totals and per-question details, or fails if they disagree."""
     engine = _open(Path(path), create=False)
     try:
-        return load_batch_from_engine(engine, run_id)
+        return _load(engine, run_id)
     finally:
         engine.dispose()
 
@@ -227,18 +243,36 @@ def _open(path: Path, create: bool) -> Engine:
     engine = create_engine(URL.create("sqlite", database=str(path.resolve())))
     try:
         if path.exists():
-            foreign = set(inspect(engine).get_table_names()) - {table.name for table in EVALUATION_TABLES}
-            if foreign:
-                raise TraceDatabaseError(f"not an evaluation database (found table {sorted(foreign)[0]})")
+            known = {table.name for table in _TABLES}
+            try:
+                existing = set(inspect(engine).get_table_names())
+            except SQLAlchemyError as error:
+                raise TraceDatabaseError("the file cannot be read as an SQLite database") from error
+            if existing - known:
+                raise TraceDatabaseError(f"not an evaluation database (found table {sorted(existing - known)[0]})")
+            if not create and existing != known:
+                raise TraceDatabaseError("not an evaluation database (tables are missing)")
         if create:
-            Base.metadata.create_all(engine, tables=EVALUATION_TABLES)
+            _create_tables(engine)
     except BaseException:
         engine.dispose()
         raise
     return engine
 
 
-def load_batch_from_engine(engine: Engine, run_id: str) -> dict[str, Any]:
+def _create_tables(engine: Engine) -> None:
+    """多个进程同时首次使用时，后到的进程重试即可看到已建好的表。 / When several processes start together, the later ones retry."""
+    for attempt in range(10):
+        try:
+            Base.metadata.create_all(engine, tables=_TABLES)
+            return
+        except OperationalError as error:
+            if attempt == 9 or not re.search("already exists|database is locked", str(error)):
+                raise
+            sleep(0.1)
+
+
+def _load(engine: Engine, run_id: str) -> dict[str, Any]:
     with Session(engine) as session:
         run = session.get(EvaluationRun, run_id)
         if run is None:
@@ -246,12 +280,16 @@ def load_batch_from_engine(engine: Engine, run_id: str) -> dict[str, Any]:
         rows = session.execute(
             select(EvaluationResult, Trace).outerjoin(Trace, Trace.trace_id == EvaluationResult.trace_id)
             .where(EvaluationResult.run_id == run_id).order_by(Trace.started_at)).all()
+        recorded = session.scalar(select(func.count(Span.span_id)).where(
+            Span.kind == "evaluation", Span.attributes["batch_id"].as_string() == run_id))
+        if recorded != len(rows):
+            raise TraceDatabaseError(f"the batch has {len(rows)} results but {recorded} recorded traces")
         cases: list[dict[str, Any]] = []
         all_calls: list[Span] = []
         span_count = 0
         for result, trace in rows:
             if trace is None:
-                raise TraceDatabaseError(f"missing trace for case {result.case_id}")
+                raise TraceDatabaseError(f"the trace of case {result.case_id} is missing")
             spans = session.scalars(select(Span).where(Span.trace_id == trace.trace_id)).all()
             roots = [span for span in spans if span.parent_span_id is None]
             identity = (roots[0].attributes or {}) if len(roots) == 1 else {}
@@ -265,11 +303,17 @@ def load_batch_from_engine(engine: Engine, run_id: str) -> dict[str, Any]:
             calls = [span for span in spans if span.kind == "model_call"]
             all_calls += calls
             span_count += len(spans)
+            recorded = {"spans": len(spans), **_usage(calls)}
+            if identity.get("recorded", recorded) != recorded:
+                raise TraceDatabaseError(f"the stages or usage of case {result.case_id} changed after recording")
             cases.append({
                 "case_id": result.case_id, "repetition": result.repetition, "trace_id": trace.trace_id,
                 "status": trace.status, "reason": trace.reason, "started_at": trace.started_at.isoformat(),
-                "duration_ms": round(trace.duration_ms, 3), "spans": len(spans), "ranking": identity.get("ranking"),
-                **_usage(calls)})
+                "duration_ms": round(trace.duration_ms, 3), "ranking": identity.get("ranking"), **recorded})
+        configuration = dict(run.configuration)
+        expected = configuration.pop(_RECORDED_CASES, len(cases))
+        if expected != len(cases):
+            raise TraceDatabaseError(f"the batch recorded {expected} cases but {len(cases)} remain")
         outcomes = {status: sum(item["status"] == status for item in cases)
                     for status in ("success", "refusal", "system_error")}
         totals = {"cases": len(cases), "outcomes": outcomes, "spans": span_count, **_usage(all_calls)}
@@ -277,7 +321,8 @@ def load_batch_from_engine(engine: Engine, run_id: str) -> dict[str, Any]:
         return {
             "run": {"run_id": run.run_id, "dataset_version": run.dataset_version, "dataset_sha256": run.dataset_sha256,
                     "code_version": run.code_version, "run_mode": run.run_mode, "status": run.status,
-                    "started_at": run.started_at.isoformat(), "configuration": run.configuration},
+                    "started_at": run.started_at.isoformat(), "recorded_cases": len(cases),
+                    "configuration": configuration},
             "totals": totals,
             "ranking_changed_cases": _changed_rankings(cases),
             "cases": cases,
@@ -302,7 +347,7 @@ def list_batches(path: Path | str) -> dict[str, Any]:
     try:
         with Session(engine) as session:
             run_ids = session.scalars(select(EvaluationRun.run_id).order_by(EvaluationRun.started_at)).all()
-        batches = [load_batch_from_engine(engine, run_id) for run_id in run_ids]
+        batches = [_load(engine, run_id) for run_id in run_ids]
     finally:
         engine.dispose()
     groups: dict[str, list[dict[str, Any]]] = {}
@@ -335,13 +380,13 @@ def _usage(calls: list[Span]) -> dict[str, Any]:
                 unknown_costs += 1
             else:
                 costs[call.currency] = costs.get(call.currency, Decimal(0)) + call.cost_amount
-    return {"model_calls": len(calls), "known_token_calls": len(known), "known_total_tokens": sum(known), "unknown_token_calls": len(tokens) - len(known),
+    return {"model_calls": len(calls), "known_total_tokens": sum(known), "unknown_token_calls": len(tokens) - len(known),
             "known_costs": {code: f"{costs[code]:f}" for code in sorted(costs)}, "unknown_cost_calls": unknown_costs}
 
 
 def _check_totals(cases: list[dict[str, Any]], totals: dict[str, Any]) -> None:
     """汇总由全部调用直接计算，再与逐题明细之和核对。 / Totals come from all calls; they must equal the sum of the details."""
-    for key in ("spans", "model_calls", "known_token_calls", "known_total_tokens", "unknown_token_calls", "unknown_cost_calls"):
+    for key in ("spans", "model_calls", "known_total_tokens", "unknown_token_calls", "unknown_cost_calls"):
         if sum(item[key] for item in cases) != totals[key]:
             raise TraceDatabaseError(f"details do not add up to the total: {key}")
     with localcontext(prec=COST_PRECISION):
@@ -399,6 +444,9 @@ def main(argv: list[str] | None = None) -> int:
         output = load_batch(args.database, args.run) if args.run else list_batches(args.database)
     except TraceDatabaseError as error:
         print(error, file=sys.stderr)
+        return 1
+    except SQLAlchemyError as error:
+        print(f"the evaluation database cannot be read: {type(error).__name__}", file=sys.stderr)
         return 1
     print(json.dumps(output, ensure_ascii=False, indent=2))
     return 0

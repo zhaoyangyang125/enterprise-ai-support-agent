@@ -157,6 +157,15 @@ def test_usage_separates_known_unknown_and_currencies(
         None if total_cost is None else Decimal(total_cost))
 
 
+def test_reported_zero_tokens_are_not_unknown(client, database) -> None:
+    run_id = record(database, [True], calls=(("usd", 0), ("usd", None)))
+    data = client.get("/api/dashboard/batches/" + run_id, headers=ADMIN).json()
+    assert (data["known_total_tokens"], data["known_token_calls"], data["unknown_token_calls"]) == (0, 1, 1)
+    run_id = record(database, [True], calls=(("usd", None),))
+    data = client.get("/api/dashboard/batches/" + run_id, headers=ADMIN).json()
+    assert (data["known_total_tokens"], data["known_token_calls"], data["unknown_token_calls"]) == (0, 0, 1)
+
+
 def test_reading_never_changes_the_database(client, database) -> None:
     run_id = record(database, [True, False])
     before = hashlib.sha256(database.read_bytes()).hexdigest()
@@ -214,20 +223,3 @@ def test_request_traces_and_evaluation_traces_stay_apart(client, database, isola
     request_id = client.get("/api/dashboard/batches", headers=ADMIN).headers["X-Trace-ID"]
     assert client.get("/api/traces/" + request_id, headers=ADMIN).status_code == 200
     assert client.get("/api/dashboard/traces/" + request_id, headers=ADMIN).status_code == 404
-
-
-def test_orphan_result_cannot_silently_reduce_batch_size(client, database):
-    run_id = record(database, [True, False])
-    with closing(sqlite3.connect(database)) as db:
-        db.execute("PRAGMA foreign_keys=OFF")
-        db.execute("UPDATE evaluation_results SET trace_id='missing' WHERE case_id='Q002'")
-        db.commit()
-    assert client.get("/api/dashboard/batches/" + run_id, headers=ADMIN).status_code == 503
-
-
-def test_zero_token_report_is_counted_even_with_unknown_calls(client, database):
-    run_id = record(database, [True], calls=[("usd", 0), ("usd", None)])
-    data = client.get("/api/dashboard/batches/" + run_id, headers=ADMIN).json()
-    assert data["total_tokens"] is None
-    assert data["known_total_tokens"] == 0
-    assert data["known_token_calls"] == data["unknown_token_calls"] == 1

@@ -179,6 +179,18 @@ test('Token の判明分と不明件数を分けて表示する', async () => {
   assert.equal(fields['判明分の Token 小計'], '20（ほか不明 1 件）');
 });
 
+test('報告された 0 Token と未報告だけの場合を区別する', async () => {
+  for (const [known_token_calls, expected] of [[1, '0（ほか不明 1 件）'], [0, 'なし（不明 1 件）']]) {
+    const { get, show } = harness(server({ data: summary({
+      model_calls: known_token_calls + 1, total_tokens: null, known_total_tokens: 0, known_token_calls,
+      unknown_token_calls: 1, cost_amount: null, unknown_cost_calls: 1 }) }).fetch);
+    await show('#dashboard');
+    const field = find(get('#dashboard-content'), (node) => node.className === 'trace-field').find(
+      (node) => node.children[0].textContent === '判明分の Token 小計');
+    assert.equal(field.children[1].textContent, expected);
+  }
+});
+
 test('未設定・記録なし・空のバッチを区別し、架空の数値を出さない', async () => {
   for (const [options, message] of [
     [{ configured: false, batches: [] }, /EVALUATION_TRACE_DB/],
@@ -341,13 +353,4 @@ test('応答が逆順に届いても、最後に選んだバッチだけを表�
   assert.equal(get('#dashboard-batch').value, OLD_RUN);
   const texts = flatten(get('#dashboard-content'));
   assert.ok(texts.includes(OLD_RUN) && !texts.includes(RUN));
-});
-
-test('報告済みの 0 Token と未報告を区別する', async () => {
-  const { get, show } = harness(server({ data: summary({
-    model_calls: 2, total_tokens: null, known_total_tokens: 0, known_token_calls: 1, unknown_token_calls: 1 }) }).fetch);
-  await show('#dashboard');
-  const fields = Object.fromEntries(find(get('#dashboard-content'), (node) => node.className === 'trace-field').map(
-    (field) => field.children.map((node) => node.textContent)));
-  assert.equal(fields['判明分の Token 小計'], '0（ほか不明 1 件）');
 });

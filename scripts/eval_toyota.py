@@ -31,6 +31,7 @@ from app.dependencies import (
 )
 from app.evaluation.trace_recorder import (
     RetrievalProbe,
+    access_scope,
     add_trace_arguments,
     check_trace_arguments,
     print_batch,
@@ -123,6 +124,7 @@ def main(argv: list[str] | None = None) -> None:
             "run_mode": "offline" if embedding_mode == "hash" and hybrid.retrieval_config()["reranker"] is None else "live",
             "retrieval": hybrid.retrieval_config(),
             "embedding": embedding_mode,
+            "access_scope": access_scope(auth.get_readable_document_version_ids(user)),
             "answer": "evidence",
             "minimum_score": service._minimum_score,
             "minimum_keyword_match_ratio": service._minimum_keyword_match_ratio,

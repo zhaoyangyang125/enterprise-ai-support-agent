@@ -24,8 +24,8 @@ from sqlalchemy.pool import NullPool
 
 from app.api.traces import KnownCost, TraceDetail, require_trace_admin, trace_detail_fields
 from app.db import session as app_session
-from app.db.models import EvaluationResult, EvaluationRun, Trace
-from app.evaluation.trace_recorder import EVALUATION_TABLES, TraceDatabaseError, load_batch_from_engine
+from app.db.models import EvaluationResult, EvaluationRun, Span, Trace
+from app.evaluation.trace_recorder import _TABLES, TraceDatabaseError, _load
 
 _LOGGER = logging.getLogger("uvicorn.error.dashboard")
 RECENT_CASES = 20
@@ -87,8 +87,8 @@ class Dashboard(BaseModel):
     latency: Latency
     model_calls: int
     total_tokens: int | None
-    known_token_calls: int
     known_total_tokens: int
+    known_token_calls: int
     unknown_token_calls: int
     cost_amount: str | None
     currency: str | None
@@ -126,7 +126,7 @@ def _open_read_only(path: Path) -> Engine:
     address = path.resolve().as_uri() + "?mode=ro"
     engine = create_engine(
         "sqlite://", poolclass=NullPool, creator=lambda: sqlite3.connect(address, uri=True, check_same_thread=False))
-    if set(inspect(engine).get_table_names()) != {table.name for table in EVALUATION_TABLES}:
+    if set(inspect(engine).get_table_names()) != {table.name for table in _TABLES}:
         raise TraceDatabaseError("not an evaluation database")
     return engine
 
@@ -182,8 +182,13 @@ def get_batch(run_id: str) -> Dashboard:
             run = session.get(EvaluationRun, run_id)
             if run is None:
                 raise HTTPException(404, "Evaluation batch not found.")
+            # Tells a reported zero apart from calls that reported nothing.
+            known_token_calls = session.scalar(
+                select(func.count(Span.span_id))
+                .join(EvaluationResult, EvaluationResult.trace_id == Span.trace_id)
+                .where(EvaluationResult.run_id == run_id, Span.kind == "model_call", Span.total_tokens.is_not(None)))
         # Also verifies that every result has its trace and that the details add up to the totals.
-        summary = load_batch_from_engine(engine, run_id)
+        summary = _load(engine, run_id)
 
     totals: dict[str, Any] = summary["totals"]
     cases = [RecentCase(**{**{key: item[key] for key in RecentCase.model_fields},
@@ -205,8 +210,8 @@ def get_batch(run_id: str) -> Dashboard:
             samples=len(durations)),
         model_calls=totals["model_calls"],
         total_tokens=None if totals["unknown_token_calls"] else totals["known_total_tokens"],
-        known_token_calls=totals["known_token_calls"],
         known_total_tokens=totals["known_total_tokens"],
+        known_token_calls=known_token_calls,
         unknown_token_calls=totals["unknown_token_calls"],
         cost_amount=next(iter(costs.values()), "0") if has_single_total else None,
         currency=next(iter(costs)) if has_single_total and costs else None,

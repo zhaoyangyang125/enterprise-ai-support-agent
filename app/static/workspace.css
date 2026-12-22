@@ -45,6 +45,10 @@
   font-size: 0.82rem;
 }
 
+.history-actions .icon-button {
+  white-space: nowrap;
+}
+
 .history-actions {
   display: flex;
   align-items: center;
@@ -355,10 +359,6 @@
     display: inline-block;
     margin-left: 5px;
   }
-}
-
-#refresh-dashboard {
-  white-space: nowrap;
 }
 
 .dashboard-picker {

@@ -268,7 +268,7 @@ function addTokenSummary(fields, result) {
   const unknownTokens = result.unknown_token_calls || 0;
   if (unknownTokens > 0) {
     // 判明分は合計ではないため、別の項目に不明件数を添えて表示する。
-    const hasKnownTokens = result.known_token_calls > 0 || result.known_total_tokens > 0 ||
+    const hasKnownTokens = result.known_total_tokens > 0 || result.known_token_calls > 0 ||
       (result.spans || []).some((span) => span.kind === "model_call" && span.total_tokens === 0);
     addTraceField(fields, "判明分の Token 小計", hasKnownTokens
       ? `${result.known_total_tokens}（ほか不明 ${unknownTokens} 件）` : `なし（不明 ${unknownTokens} 件）`);
