@@ -191,6 +191,32 @@ def converted_outside_the_failing_stage():
         raise RuntimeError from error
 
 
+def denial_converted_outside_the_stage():
+    try:
+        with stage("authorization"):
+            raise PermissionError
+    except PermissionError as error:
+        raise RuntimeError from error
+
+
+def error_after_a_refusal_mark():
+    with stage("evidence") as span:
+        span.mark("refusal", "insufficient_evidence")
+        raise ValueError
+
+
+class UncomparableError(Exception):
+    def __eq__(self, other):
+        raise AssertionError("errors must be compared by identity")
+
+    __hash__ = None
+
+
+def uncomparable_error():
+    with stage("generation"):
+        raise UncomparableError from ValueError()
+
+
 def failure_after_an_earlier_mark():
     with stage("generation"):
         with stage("retrieval") as span:
@@ -213,6 +239,10 @@ def recover_from_timeout():
     (every_attempt_timed_out, "model_timeout"),
     (converted_outside_the_failing_stage, "parse_failure"),
     (failure_after_an_earlier_mark, "stage_error"),
+    # 原因必须与「系统错误」这一最终状态一致。 / The reason must agree with the final status, a system error.
+    (denial_converted_outside_the_stage, "unhandled_exception"),
+    (error_after_a_refusal_mark, "unhandled_exception"),
+    (uncomparable_error, "stage_error"),
 ])
 def test_reason_comes_from_the_error_that_ended_the_case(tmp_path, fail, reason) -> None:
     """已经恢复的重试不是最终失败的原因。 / An attempt that recovered is not why the case failed."""

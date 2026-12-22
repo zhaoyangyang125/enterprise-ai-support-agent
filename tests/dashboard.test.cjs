@@ -590,6 +590,46 @@ test('報告された 0 Token は対象外にしない', async () => {
   assert.deepEqual(cells(groupsOf(get)[1])[0].slice(5, 8), ['0', '0', '0']);
 });
 
+test('Token を伴わない課金だけの場合は合計も対象外とし、0 や不明と区別する', async () => {
+  for (const [totals, expected] of [
+    [{ model_calls: 2 }, '対象外'],
+    [{ model_calls: 2, known_token_calls: 2 }, '0'],
+    [{ model_calls: 2, unknown_token_calls: 2, total_tokens: null }, '不明'],
+    [{}, '0'],
+  ]) {
+    const values = usageTotals(totals);
+    for (const page of ['dashboard', 'usage']) {
+      const { get, show } = harness(boardServer({
+        data: summary(values), usage: { batch: batch(RUN, { run_mode: 'live' }), ...values, groups: [] } }).fetch);
+      await show(`#${page}`);
+      const field = find(get('#dashboard-content'), (node) => node.className === 'trace-field').find(
+        (node) => node.children[0].textContent === '合計 Token');
+      assert.equal(field.children[1].textContent, expected, `${page} ${JSON.stringify(totals)}`);
+    }
+  }
+});
+
+test('実行記録の詳細でも、ページ課金の Token を対象外と表示する', async () => {
+  for (const [span, total, expected] of [
+    [{ billing_unit: 'page', billed_units: '1', total_tokens: null }, 0, '対象外'],
+    [{ billing_unit: 'token', total_tokens: 0, input_tokens: 0, output_tokens: 0 }, 0, '0'],
+    [{ billing_unit: 'token', total_tokens: null }, null, '不明'],
+    [{ billing_unit: 'search', billed_units: '1', total_tokens: 22 }, 22, '22'],
+  ]) {
+    const call = { span_id: 'call', parent_span_id: 'root', name: 'ocr', kind: 'model_call', status: 'success',
+      duration_ms: 1, retry_index: 0, usage_kind: 'actual', ...span };
+    const { fetch } = boardServer();
+    const { get, show } = harness(async (url, options) => url.startsWith('/api/dashboard/traces/')
+      ? { ok: true, json: async () => ({ ...detail('trace-Q01'), total_tokens: total, spans: [...detail('x').spans, call] }) }
+      : fetch(url, options));
+    await show(`#dashboard/${RUN}/trace-Q01`);
+    const totals = find(get('#trace-detail-content'), (node) => node.className === 'trace-field').filter(
+      (node) => node.children[0].textContent === '合計 Token').map((node) => node.children[1].textContent);
+    // 一つ目は全体、二つ目は根のステージ、三つ目がこの呼び出し。
+    assert.deepEqual(totals, [expected, '対象外', expected], JSON.stringify(span));
+  }
+});
+
 test('別のバッチやページへ移る時は、読み込みを待たずに先頭へ戻す', async () => {
   let hold = false;
   const { fetch } = boardServer();
