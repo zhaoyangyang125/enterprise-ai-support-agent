@@ -123,6 +123,41 @@ python -m scripts.run_corpus_evaluation
 python -m pytest tests/evaluation/test_corpus_suite.py -q
 ```
 
+### 検索方式と評価の設定
+
+| 項目 | 離線評価の既定（exact） | アプリケーション本体（HNSW） |
+|---|---|---|
+| ベクトル検索 | 権限と metadata で絞り込んだ全 Chunk の余弦距離を計算 | Chroma の近似検索 |
+| 同点の順序 | 距離、次に `chunk_id` | 規定なし |
+| インデックスの再構築後 | 同じ結果 | 候補や順位が変わることがある |
+| 用途 | 小規模な回帰評価、変更前後の比較 | 利用者の質問への回答 |
+
+exact は質問ごとに候補をすべて読み込むため、大規模な文書や本番には向かない。1024次元の実 Embedding や大規模データでの速度は測定していない。exact と HNSW の指標は区別して記録し、exact の値を本番の精度として扱わない。
+
+exact是逐个比较的精确检索，用于小规模离线回归；正式应用使用HNSW近似检索。两者的指标要分开记录，不能把exact的分数当作线上表现。
+
+| 評価スクリプト | exact（既定） | HNSW で測る方法 |
+|---|---|---|
+| `scripts.run_corpus_evaluation` | 指定不要 | Python から `run_corpus_evaluation(search_mode="hnsw")` |
+| `scripts.eval_toyota`、`scripts/eval_hokan.py` | 指定不要 | `--search-mode hnsw` |
+| `app.evaluation.real_provider_suite`（有料 API。明示的に有効にした場合のみ実行） | 指定不要 | 切り替え用の引数なし |
+
+`real_provider_suite` は内部で `run_corpus_evaluation` を使うため、今後の実行は exact になる。過去の HNSW の値とそのまま比べない。
+
+HNSW の値は一回の測定では判断せず、インデックスを作り直して複数回測る。使った設定は `run_corpus_evaluation` と `real_provider_suite` では JSON の `dataset.retrieval_config`、`eval_toyota` と `eval_hokan` では先頭行の `retrieval config` に出力される。
+
+| 設定 | 値 | 意味 |
+|---|---|---|
+| `vector.search_mode` | `exact` / `hnsw` | ベクトル検索の方式 |
+| `vector.distance` | `cosine` | 距離の種類 |
+| `vector.tie_break` | `chunk_id` | 同じ距離のときの順序（exact のみ） |
+| `vector.hnsw` | `ef_search`、`ef_construction`、`max_neighbors` | 近似検索のパラメータ（hnsw のみ） |
+| `candidate_multiplier` | 4 | 上位5件に対し、ベクトルとBM25の候補を各20件取得 |
+| `minimum_vector_score` | 0.15 | これ未満のベクトル候補を統合前に除外 |
+| `reranker`、`rerank_candidates` | 既定は `null` | 再順位付けの方式と候補数 |
+
+このレポートの冒頭から第6節まで（2026-09-22 の再測定と 2026-09-26 の千問の結果を含む）と README の指標は、exact の導入前に HNSW で測定した当時の記録であり、書き換えていない。
+
 ## 8. 全体回帰テスト
 
 ```text
