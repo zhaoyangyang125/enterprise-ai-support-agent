@@ -3,7 +3,7 @@ import logging
 import math
 import re
 from collections import Counter
-from typing import Protocol
+from typing import Any, Protocol
 
 from app.repositories.vector_repository import (
     ChromaVectorRepository,
@@ -122,7 +122,9 @@ class Bm25KeywordRetriever:
         """计算单个文档的BM25分数。 / Calculates one BM25 score."""
         term_counts = Counter(document)
         score = 0.0
-        for term in set(query_terms):
+        # 浮点累加顺序必须固定；set 的顺序随进程哈希种子变化，会改变分数末位和同分排名。
+        # Keep the float summation order fixed: set order varies with the process hash seed and can flip near-ties.
+        for term in sorted(set(query_terms)):
             term_count = term_counts.get(term, 0)
             if term_count == 0:
                 continue
@@ -323,6 +325,17 @@ class HybridVectorRepository:
         self._minimum_vector_score = minimum_vector_score
         self._reranker = reranker
         self._rerank_candidates = rerank_candidates
+
+    def retrieval_config(self) -> dict[str, Any]:
+        """返回可写入评测报告的混合检索配置。 / Returns the hybrid retrieval configuration for evaluation reports."""
+        describe_vector = getattr(self._vector, "retrieval_config", None)
+        return {
+            "vector": describe_vector() if describe_vector else type(self._vector).__name__,
+            "candidate_multiplier": self._candidate_multiplier,
+            "minimum_vector_score": self._minimum_vector_score,
+            "reranker": None if self._reranker is None else type(self._reranker).__name__,
+            "rerank_candidates": None if self._reranker is None else self._rerank_candidates,
+        }
 
     def search(
         self,
