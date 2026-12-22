@@ -10,6 +10,7 @@ from fastapi.staticfiles import StaticFiles
 
 from app.tracing import stage
 from app.api.chat import router as chat_router
+from app.api.dashboard import router as dashboard_router
 from app.api.error_handlers import (
     leave_balance_not_found_handler,
     leave_request_error_handler,
@@ -65,6 +66,7 @@ app.include_router(leave_balance_router)
 app.include_router(leave_requests_router)
 app.include_router(chat_router)
 app.include_router(traces_router)
+app.include_router(dashboard_router)
 
 _STATIC_DIRECTORY = Path(__file__).parent / "static"
 app.mount("/static", StaticFiles(directory=_STATIC_DIRECTORY), name="static")

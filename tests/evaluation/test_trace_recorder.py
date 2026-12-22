@@ -10,6 +10,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
@@ -30,6 +31,7 @@ from app.evaluation.trace_recorder import (
 )
 from app.main import app
 from app.schemas.rag import RetrievedChunk
+from app.services.dashscope_rag_providers import QwenAnswerGenerator
 from app.tracing import model_call, stage
 from scripts import eval_hokan, eval_toyota, run_corpus_evaluation as corpus_script
 
@@ -142,6 +144,85 @@ def test_failed_case_is_kept_and_the_error_is_not_hidden(tmp_path) -> None:
     assert query(path, "SELECT status FROM evaluation_runs") == [("failed",)]
     assert query(path, "SELECT reason FROM traces WHERE status = 'system_error'") == [("model_timeout",)]
     assert b"private question" not in path.read_bytes()
+
+
+class Reply:
+    content = "fictional evidence"
+
+
+def qwen(replies):
+    replies = iter(replies)
+
+    def respond(request):
+        reply = next(replies)
+        if isinstance(reply, Exception):
+            raise reply
+        return httpx.Response(200, json=reply)
+
+    return QwenAnswerGenerator("fictional-key", "qwen-model", transport=httpx.MockTransport(respond))
+
+
+def invalid_reply_after_recovered_timeout():
+    with stage("generation"):
+        qwen([httpx.ReadTimeout("slow"), {"choices": []}]).generate("question", [Reply()])
+
+
+def error_in_the_stage_after_recovered_timeout():
+    with stage("generation"):
+        recover_from_timeout()
+        raise ValueError
+
+
+def error_outside_stages_after_recovered_timeout():
+    recover_from_timeout()
+    raise ValueError
+
+
+def every_attempt_timed_out():
+    with stage("generation"):
+        qwen([httpx.ReadTimeout("slow")] * 4).generate("question", [Reply()])
+
+
+def converted_outside_the_failing_stage():
+    try:
+        with stage("parsing"):
+            raise ValueError
+    except ValueError as error:
+        raise RuntimeError from error
+
+
+def failure_after_an_earlier_mark():
+    with stage("generation"):
+        with stage("retrieval") as span:
+            span.mark("success", "empty_retrieval")
+            raise ValueError
+
+
+def recover_from_timeout():
+    try:
+        with model_call("test", "chat", "answer_generation"):
+            raise TimeoutError
+    except TimeoutError:
+        pass
+
+
+@pytest.mark.parametrize("fail, reason", [
+    (invalid_reply_after_recovered_timeout, "external_service_error"),
+    (error_in_the_stage_after_recovered_timeout, "stage_error"),
+    (error_outside_stages_after_recovered_timeout, "unhandled_exception"),
+    (every_attempt_timed_out, "model_timeout"),
+    (converted_outside_the_failing_stage, "parse_failure"),
+    (failure_after_an_earlier_mark, "stage_error"),
+])
+def test_reason_comes_from_the_error_that_ended_the_case(tmp_path, fail, reason) -> None:
+    """已经恢复的重试不是最终失败的原因。 / An attempt that recovered is not why the case failed."""
+    path = tmp_path / "evaluation.db"
+    with pytest.raises(Exception):
+        with batch(path) as recording:
+            recording.start(CONFIG)
+            with recording.case("Q01"):
+                fail()
+    assert query(path, "SELECT status, reason FROM traces") == [("system_error", reason)]
 
 
 def test_case_without_an_outcome_is_an_error(tmp_path) -> None:
@@ -443,7 +524,8 @@ def demo_store(tmp_path, monkeypatch):
     from app.dependencies import get_vector_repository
 
     monkeypatch.chdir(tmp_path)
-    for name, value in {"RAG_VECTOR_PATH": "store", "RAG_EMBEDDING_MODE": "hash", "RAG_RERANK_MODE": "off"}.items():
+    # Chroma shares one instance per path string: a relative path would reuse the store of the previous test.
+    for name, value in {"RAG_VECTOR_PATH": str(tmp_path / "store"), "RAG_EMBEDDING_MODE": "hash", "RAG_RERANK_MODE": "off"}.items():
         monkeypatch.setenv(name, value)
     engine = create_engine("sqlite:///" + (tmp_path / "documents.db").as_posix())
     factory = sessionmaker(bind=engine, expire_on_commit=False)
@@ -452,6 +534,7 @@ def demo_store(tmp_path, monkeypatch):
     monkeypatch.setattr(seed, "create_schema", lambda: None)
     get_vector_repository.cache_clear()
     seed.seed_development_data()
+    assert (tmp_path / "store").is_dir(), "the store of another test was reused"
     yield factory
     get_vector_repository.cache_clear()
     engine.dispose()
