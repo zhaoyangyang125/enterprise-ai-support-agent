@@ -284,8 +284,21 @@ function displayCost(amount, currency) {
   return amount == null ? "不明" : `${currency || "通貨不明"} ${formatDecimal(amount)}`;
 }
 
+// ページや回数で課金する呼び出しは Token を伴わない。それだけの場合、合計は 0 でも不明でもない。
+function hasOnlyTokenlessCalls(result) {
+  if (result.known_token_calls != null) {
+    return result.model_calls > 0 && result.known_token_calls + result.unknown_token_calls === 0;
+  }
+  const calls = (result.spans || []).filter((span) => span.kind === "model_call");
+  return calls.length > 0 && calls.every((call) => tokenFallback(call) === "対象外");
+}
+
+function tokenFallback(call) {
+  return call.billing_unit && call.billing_unit !== "token" && call.total_tokens == null ? "対象外" : "不明";
+}
+
 function addTokenSummary(fields, result) {
-  addTraceField(fields, "合計 Token", displayValue(result.total_tokens));
+  addTraceField(fields, "合計 Token", hasOnlyTokenlessCalls(result) ? "対象外" : displayValue(result.total_tokens));
   const unknownTokens = result.unknown_token_calls || 0;
   if (unknownTokens > 0) {
     // 判明分は合計ではないため、別の項目に不明件数を添えて表示する。
@@ -357,9 +370,10 @@ function spanCard(span, duration) {
   const usageLabels = { actual: "実測", estimated: "推定", unknown: "不明", none: "対象外" };
   addTraceField(fields, "用量の種類", usageLabels[span.usage_kind] || "不明");
   const usageFallback = span.usage_kind === "none" ? "対象外" : "不明";
-  addTraceField(fields, "入力 Token", displayValue(span.input_tokens, usageFallback));
-  addTraceField(fields, "出力 Token", displayValue(span.output_tokens, usageFallback));
-  addTraceField(fields, "合計 Token", displayValue(span.total_tokens, usageFallback));
+  const tokenText = span.usage_kind === "none" ? "対象外" : tokenFallback(span);
+  addTraceField(fields, "入力 Token", displayValue(span.input_tokens, tokenText));
+  addTraceField(fields, "出力 Token", displayValue(span.output_tokens, tokenText));
+  addTraceField(fields, "合計 Token", displayValue(span.total_tokens, tokenText));
   addTraceField(fields, "課金単位", displayValue(span.billing_unit, usageFallback));
   addTraceField(fields, "課金量", span.billed_units == null ? usageFallback : formatDecimal(span.billed_units));
   addTraceField(fields, "費用", span.cost_amount == null ? usageFallback : displayCost(span.cost_amount, span.currency));
@@ -646,7 +660,7 @@ function renderUsage(result) {
     ? "このバッチはモデルを呼び出していません。オフライン評価はローカルのハッシュ Embedding と根拠の提示だけで回答するため、Token と費用は 0 です。"
     : "このバッチにモデル呼び出しの記録はありません。";
   const groups = result.groups.map((group) => {
-    const tokens = group.known_token_calls + group.unknown_token_calls === 0 ? "Token 対象外" : group.unknown_token_calls > 0
+    const tokens = hasOnlyTokenlessCalls(group) ? "Token 対象外" : group.unknown_token_calls > 0
       ? `Token 判明分 ${group.known_token_calls > 0 ? group.known_total_tokens : "なし"}（不明 ${group.unknown_token_calls} 件）`
       : `Token ${group.total_tokens}`;
     const [cost, note] = costSummary(group);
@@ -678,8 +692,7 @@ function callsTable(batchId, calls) {
       (text) => createElement("td", "", text)), outcome, ...[
       { actual: "実測", estimated: "推定" }[call.usage_kind] || "不明",
       ...[call.input_tokens, call.output_tokens, call.total_tokens].map(
-        // ページや回数で課金する呼び出しは、もともと Token を伴わない。
-        (count) => displayValue(count, call.billing_unit === "token" || call.total_tokens != null ? "不明" : "対象外")),
+        (count) => displayValue(count, tokenFallback(call))),
       `${call.billed_units == null ? "不明" : formatDecimal(call.billed_units)}（単位：${displayValue(call.billing_unit)}）`,
       displayCost(call.cost_amount, call.currency), displayValue(call.price_version), formatTraceTime(call.started_at),
     ].map((text) => createElement("td", "", text)));

@@ -147,6 +147,7 @@ class RequestTracingMiddleware:
         started = perf_counter()
         status_code = 500
         failed = False
+        error: Exception | None = None
 
         async def send_with_trace_id(message: Message) -> None:
             nonlocal status_code
@@ -158,8 +159,9 @@ class RequestTracingMiddleware:
         try:
             with capture(trace_id) as tree:
                 await self.app(scope, receive, send_with_trace_id)
-        except Exception:
+        except Exception as exception:
             failed = True
+            error = exception
             raise
         finally:
             status, reason = _outcome(
@@ -168,11 +170,8 @@ class RequestTracingMiddleware:
             if status_code == 422 and scope["state"].get("missing_identity"):
                 status, reason = "permission_denied", "permission_denied"
             elif status == "system_error":
-                # Nested failures are recorded in execution order, deepest last.
-                failed_stages = [s for s in tree.spans if s.status == "system_error"]
-                if failed_stages:
-                    last = failed_stages[-1]
-                    reason = last.reason or reason
+                # Handlers turn most errors into responses before they reach this middleware.
+                reason = tree.failure_reason(error or tree.escaped_error()) or reason
             method = scope["method"]
             await _save_request_trace(
                 scope,

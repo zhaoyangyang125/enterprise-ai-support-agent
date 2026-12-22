@@ -25,17 +25,27 @@ class Capture:
     failures: list[tuple[Exception, Span]] = field(default_factory=list)
 
     def failure_reason(self, error: BaseException | None) -> str | None:
-        """The reason recorded where this error, or the error behind it, was first seen.
+        """Why a system error happened: the reason recorded where it, or the error behind it, was first seen.
 
         An attempt that recovered raised a different error, so it is never mistaken for the final cause.
+        Stages that ended in a refusal or a denial are skipped, because they would contradict a system error.
         """
-        seen: list[BaseException] = []
-        while error is not None and error not in seen:
+        seen: set[int] = set()
+        while error is not None and id(error) not in seen:
             for failed, span in self.failures:
-                if failed is error and span.status != "success" and span.reason:
+                if failed is error and span.status == "system_error" and span.reason:
                     return span.reason
-            seen.append(error)
+            seen.add(id(error))
             error = error.__cause__ or (None if error.__suppress_context__ else error.__context__)
+        return None
+
+    def escaped_error(self) -> Exception | None:
+        """The error that left the outermost stage last; None if an enclosing stage caught it and went on.
+
+        Used when a framework has already turned the error into a response.
+        """
+        if self.failures and self.failures[-1][1].parent_span_id == self.root_id:
+            return self.failures[-1][0]
         return None
 
 

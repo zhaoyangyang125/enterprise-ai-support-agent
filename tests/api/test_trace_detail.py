@@ -2,6 +2,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from sqlalchemy import update
 from sqlalchemy.exc import IntegrityError
@@ -74,6 +75,70 @@ def test_retry_tree_totals_and_access(client, isolated_trace_store):
     assert second["retry_index"] == 1 and second["usage_kind"] == "actual"
     assert second["price_version"] == "offline-test"
     assert all(s["duration_ms"] >= 0 for s in data["spans"])
+
+
+class FailingRouter:
+    """按消息选择失败方式；每种都先有一次已恢复的超时。 / The message selects the failure; each follows a recovered timeout."""
+
+    def route(self, message, *_):
+        if message == "outside":
+            self.recover()
+            raise RuntimeError("private")
+        with stage("search_document", kind="tool"):
+            if message == "nested-recovery":
+                self.recover()
+                raise HTTPException(503, "unavailable")
+            with stage("generation"):
+                self.recover()
+                if message == "provider":
+                    with model_call("test", "test-model", "answer_generation", retry_index=1):
+                        raise RagProviderError("rag_answer_empty")
+                if message == "timeout":
+                    with model_call("test", "test-model", "answer_generation", retry_index=1):
+                        raise TimeoutError
+                raise ValueError("private")
+
+    @staticmethod
+    def recover():
+        try:
+            with model_call("test", "test-model", "answer_generation"):
+                raise TimeoutError
+        except TimeoutError:
+            pass
+
+
+@pytest.mark.parametrize("message, status_code, reason", [
+    ("provider", 503, "external_service_error"),
+    ("stage", 500, "stage_error"),
+    ("timeout", 500, "model_timeout"),
+    ("nested-recovery", 503, "stage_error"),
+    ("outside", 500, "unhandled_exception"),
+])
+def test_recovered_attempt_is_not_the_reason_of_a_failed_request(client, monkeypatch, message, status_code, reason):
+    monkeypatch.setitem(app.dependency_overrides, get_agent_router, FailingRouter)
+    failing = TestClient(app, raise_server_exceptions=False)
+    response = failing.post("/api/chat", headers=ADMIN, json={"message": message})
+    assert response.status_code == status_code
+    detail = client.get("/api/traces/" + response.headers["X-Trace-ID"], headers=ADMIN).json()
+    assert (detail["status"], detail["reason"]) == ("system_error", reason)
+    recovered = next(span for span in detail["spans"] if span["kind"] == "model_call")
+    assert recovered["reason"] == "model_timeout", "the attempt itself keeps its own reason"
+
+
+def test_http_error_after_a_recovered_attempt_keeps_the_http_reason(client, monkeypatch):
+    """阶段之外的 HTTP 错误没有对应阶段，不得借用已恢复的原因。
+    An HTTP error raised outside every stage must not borrow the reason of a recovered attempt."""
+
+    class Router:
+        def route(self, message, *_):
+            with stage("search_document", kind="tool"):
+                FailingRouter.recover()
+            raise HTTPException(503, "unavailable")
+
+    monkeypatch.setitem(app.dependency_overrides, get_agent_router, Router)
+    response = client.post("/api/chat", headers=ADMIN, json={"message": "x"})
+    detail = client.get("/api/traces/" + response.headers["X-Trace-ID"], headers=ADMIN).json()
+    assert (response.status_code, detail["status"], detail["reason"]) == (503, "system_error", "server_error")
 
 
 def test_missing_identity_offline_and_no_call(client, isolated_trace_store):
