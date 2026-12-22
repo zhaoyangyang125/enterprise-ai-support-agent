@@ -20,6 +20,22 @@ const dashboardContent = document.querySelector("#dashboard-content");
 const dashboardFeedback = document.querySelector("#dashboard-feedback");
 const dashboardBatch = document.querySelector("#dashboard-batch");
 let dashboardTable = null;
+let dashboardGroups = [];
+const dashboardView = document.querySelector("#dashboard");
+// 評価データの三つのページは、同じ領域とバッチ選択を使い、内容だけを切り替える。
+function boardPage(page, title, description, backLabel, path, render) {
+  return {
+    view: dashboardView, hash: `#${page}`, title, description, backLabel, path, render,
+    tab: document.querySelector(`#tab-${page}`), detailUrl: "/api/dashboard/traces/",
+    table: () => dashboardTable || dashboardContent, load: () => loadBoard(lists[page]),
+    clear() {
+      dashboardContent.replaceChildren();
+      dashboardBatch.replaceChildren();
+      dashboardFeedback.textContent = "ユーザー設定が変更されました。ダッシュボードを更新してください。";
+    },
+    buttons: new Map(), batchId: "", loadedBatchId: "", shownBatchId: "",
+  };
+}
 // 詳細を開ける一覧。位置の復元、応答の順序、身份変更時の消去は共通の処理で扱う。
 const lists = {
   history: {
@@ -31,19 +47,18 @@ const lists = {
     },
     buttons: new Map(), generation: 0, batchId: "", loadedBatchId: "", shownBatchId: "",
   },
-  dashboard: {
-    view: document.querySelector("#dashboard"), hash: "#dashboard", backLabel: "← ダッシュボードに戻る",
-    detailUrl: "/api/dashboard/traces/", table: () => dashboardTable || dashboardContent, load: () => loadDashboard(),
-    clear() {
-      dashboardContent.replaceChildren();
-      dashboardBatch.replaceChildren();
-      dashboardFeedback.textContent = "ユーザー設定が変更されました。ダッシュボードを更新してください。";
-    },
-    buttons: new Map(), generation: 0, batchId: "", loadedBatchId: "", shownBatchId: "",
-  },
+  dashboard: boardPage("dashboard", "ダッシュボード",
+    "記録済みの評価バッチを選び、集計と一問ごとの実行記録を確認できます。", "← ダッシュボードに戻る", "", renderDashboard),
+  usage: boardPage("usage", "トークン・費用",
+    "モデル呼び出しを日付とモデルで集計し、一回ごとの用量と費用を確認できます。", "← トークン・費用に戻る", "/usage", renderUsage),
+  errors: boardPage("errors", "エラー分析",
+    "回答見送り・権限拒否・システムエラーを分けて集計し、理由から実行記録を確認できます。", "← エラー分析に戻る", "/errors", renderErrors),
 };
+const boardPages = [lists.dashboard, lists.usage, lists.errors];
+let boardGeneration = 0;
 const recentCases = 20;
-let showAllCases = null;
+// 折りたたまれた行を、位置の復元前に表示する。
+let revealItem = null;
 let currentList = lists.history;
 let detailGeneration = 0;
 // 詳細を開く直前の一覧の位置。再読み込み後も使えるよう履歴エントリにも保存する。
@@ -69,10 +84,11 @@ for (const selector of ["#user-id", "#department-id", "#role-ids"]) {
       list.batchId = "";
       list.shownBatchId = "";
     }
-    showAllCases = null;
+    revealItem = null;
+    updateTabs("");
     listPosition = null;
     restorePending = false;
-    if (!detailView.hidden || !lists.dashboard.view.hidden) {
+    if (!detailView.hidden || !dashboardView.hidden) {
       currentList.view.hidden = false;
       // 旧ユーザーの Trace ID やバッチ ID を URL に残さない。
       window.history.replaceState(null, "", currentList.hash);
@@ -177,16 +193,17 @@ async function copyTraceId(traceId, feedback = traceFeedback) {
   }
 }
 
-function detailButton(list, traceId, text, label, hash) {
+// key は一覧の中で行を特定する値。同じ Trace が複数の行に現れるページでは Trace ID と異なる。
+function detailButton(list, key, text, label, hash) {
   const button = createElement("button", "trace-open-button", text);
   button.type = "button";
   button.setAttribute("aria-label", label);
   button.addEventListener("click", () => {
     // state は「直前のエントリが一覧」の印も兼ねるため、ここでだけ新しく付ける。
-    window.history.pushState({ listPosition: currentListPosition(traceId) }, "", hash);
+    window.history.pushState({ listPosition: currentListPosition(key) }, "", hash);
     return updatePageView();
   });
-  list.buttons.set(traceId, button);
+  list.buttons.set(key, button);
   return button;
 }
 
@@ -300,10 +317,7 @@ function addTraceField(list, label, value) {
   list.append(field);
 }
 
-function spanCard(span, duration) {
-  const card = createElement("details", "span-card");
-  const title = createElement("summary", "span-heading");
-  const stage = createElement("span", "span-stage");
+function stageLabel(name, kind) {
   const labels = {
     "http.request": "リクエスト", authentication: "認証", authorization: "権限確認",
     routing: "ルーティング", parsing: "文書解析", retrieval: "検索", rerank: "再順位付け",
@@ -312,9 +326,16 @@ function spanCard(span, duration) {
     embedding: "ベクトル化", vision: "画像解析", ocr: "文字認識",
     "evaluation.case": "評価の一問",
   };
-  if (span.kind === "model_call") labels.rerank = "モデルによる再順位付け";
-  stage.append(createElement("strong", "", labels[span.name] || span.name),
-    createElement("small", "", labels[span.name] ? span.name : span.kind));
+  if (kind === "model_call") labels.rerank = "モデルによる再順位付け";
+  return labels[name] || name;
+}
+
+function spanCard(span, duration) {
+  const card = createElement("details", "span-card");
+  const title = createElement("summary", "span-heading");
+  const stage = createElement("span", "span-stage");
+  const label = stageLabel(span.name, span.kind);
+  stage.append(createElement("strong", "", label), createElement("small", "", label === span.name ? span.kind : span.name));
   if (span.retry_index > 0) stage.append(createElement("span", "retry-label", `再試行 ${span.retry_index}`));
   title.append(stage, traceStatus(span.status), createElement("span", "span-duration", formatDuration(span.duration_ms)));
   const bar = createElement("progress", "span-duration-bar");
@@ -441,9 +462,16 @@ function closeTraceDetail() {
   detailFeedback.textContent = "";
 }
 
-function currentListPosition(traceId) {
+function tableOf(key) {
+  return currentList.buttons.get(key)?.closest?.(".history-table-wrap") || currentList.table();
+}
+
+function currentListPosition(key) {
   // 位置はバッチごとのものなので、どのバッチの一覧かも記録する。
-  return { traceId, batchId: currentList.shownBatchId, top: window.scrollY || 0, left: currentList.table().scrollLeft || 0 };
+  return {
+    traceId: key, batchId: currentList.shownBatchId, top: window.scrollY || 0, left: tableOf(key).scrollLeft || 0,
+    open: dashboardGroups.flatMap((group, index) => group.open ? [index] : []),
+  };
 }
 
 function returnToList() {
@@ -460,9 +488,9 @@ function restoreListPosition() {
   restorePending = false;
   if ((listPosition.batchId || "") !== currentList.shownBatchId) return window.scrollTo(0, 0);
   if (focusMoved) return;
-  if (!currentList.buttons.has(listPosition.traceId)) showAllCases?.();
+  if (currentList !== lists.history) revealItem?.(listPosition);
   currentList.buttons.get(listPosition.traceId)?.focus({ preventScroll: true });
-  currentList.table().scrollLeft = listPosition.left;
+  tableOf(listPosition.traceId).scrollLeft = listPosition.left;
   window.scrollTo(0, listPosition.top);
 }
 
@@ -521,18 +549,38 @@ function metricCard(label, value, notes) {
   return card;
 }
 
-function costCard(result) {
+function costSummary(result) {
   const costs = result.known_costs || [];
   const amounts = costs.map((cost) => displayCost(cost.amount, cost.currency)).join("、");
   const unknown = result.unknown_cost_calls;
   if (unknown > 0) {
     // 判明分は合計ではないため、値の欄には出さない。
-    return metricCard("推定費用", "不明", [
-      amounts ? `判明分 ${amounts}（ほか不明 ${unknown} 件）` : `判明分 なし（不明 ${unknown} 件）`]);
+    return ["不明", amounts ? `判明分 ${amounts}（ほか不明 ${unknown} 件）` : `判明分 なし（不明 ${unknown} 件）`];
   }
-  if (costs.length > 1) return metricCard("推定費用", "通貨別", [amounts, "通貨が異なるため合算していません。"]);
-  return metricCard("推定費用", displayCost(result.cost_amount, result.currency), [
-    result.model_calls === 0 ? "モデル呼び出しはありません。" : `モデル呼び出し ${result.model_calls} 回・料金表による推定`]);
+  if (costs.length > 1) return ["通貨別", amounts, "通貨が異なるため合算していません。"];
+  return [displayCost(result.cost_amount, result.currency),
+    result.model_calls === 0 ? "モデル呼び出しはありません。" : `モデル呼び出し ${result.model_calls} 回・料金表による推定`];
+}
+
+function costCard(result) {
+  const [value, ...notes] = costSummary(result);
+  return metricCard("推定費用", value, notes);
+}
+
+function outcomeText(outcomes) {
+  const parts = [`成功 ${outcomes.success}`, `回答見送り ${outcomes.refusal}`];
+  if (outcomes.permission_denied > 0) parts.push(`権限拒否 ${outcomes.permission_denied}`);
+  return [...parts, `システムエラー ${outcomes.system_error}`].join("・");
+}
+
+function reasonLabel(reason) {
+  const labels = {
+    insufficient_evidence: "根拠不足", empty_retrieval: "検索結果なし", model_timeout: "モデルの応答待ち時間超過",
+    permission_denied: "権限なし", external_service_error: "外部サービスのエラー", parse_failure: "文書の解析失敗",
+    stage_error: "処理中のエラー", unhandled_exception: "想定外のエラー",
+  };
+  if (!reason) return "理由の記録なし";
+  return labels[reason] ? `${labels[reason]}（${reason}）` : reason;
 }
 
 function renderDashboard(result) {
@@ -540,7 +588,7 @@ function renderDashboard(result) {
   const cards = createElement("div", "metric-grid");
   cards.append(
     metricCard("リクエスト数", `${result.requests} 件`, [
-      `成功 ${outcomes.success}・回答見送り ${outcomes.refusal}・システムエラー ${outcomes.system_error}`]),
+      outcomeText(outcomes)]),
     metricCard("正常拒否率", result.refusal_rate == null ? "—" : `${(result.refusal_rate * 100).toFixed(1)}%`, [
       `根拠不足で回答を見送った割合（${outcomes.refusal} / ${result.requests} 件）`,
       "拒否の正しさは評価していません。"]),
@@ -561,14 +609,113 @@ function renderDashboard(result) {
   addTraceField(fields, "コード版", batch.code_version);
   addTraceField(fields, "評価バッチ", batch.run_id);
 
-  lists.dashboard.buttons.clear();
-  const parts = [cards, fields, casesSection(batch.run_id, result.cases)];
-  if (batch.status !== "completed") {
-    parts.unshift(createElement("p", "dashboard-notice",
-      `このバッチは${batchStatuses[batch.status] || batch.status}です。記録済みの分だけを集計しています。`));
+  return [cards, fields, casesSection(batch.run_id, result.cases)];
+}
+
+// 詳細の行をまとめた折りたたみ。戻った時は、開いていたものを開き直す。
+function collapsibleGroup(title, notes, table) {
+  const group = createElement("details", "dashboard-group");
+  const summary = createElement("summary", "dashboard-group-heading");
+  summary.append(createElement("strong", "", title), ...notes.map((note) => createElement("span", "", note)));
+  group.append(summary, table);
+  dashboardGroups.push(group);
+  return group;
+}
+
+function revealGroups(position) {
+  for (const index of position.open || []) if (dashboardGroups[index]) dashboardGroups[index].open = true;
+}
+
+function groupSection(title, groups, emptyText, description) {
+  const section = createElement("section", "dashboard-recent");
+  section.append(createElement("h3", "", title));
+  if (description) section.append(createElement("p", "history-description", description));
+  section.append(...(groups.length ? groups : [createElement("p", "empty-state", emptyText)]));
+  return section;
+}
+
+function renderUsage(result) {
+  const { batch } = result;
+  const fields = createElement("dl", "trace-metrics");
+  addTraceField(fields, "モデル呼び出し", callText(result));
+  addUsageSummary(fields, result);
+  addTraceField(fields, "データの出所", `${sourceLabel(batch.source)}（${batch.dataset}）`);
+  addTraceField(fields, "評価バッチ", batch.run_id);
+  revealItem = revealGroups;
+  const emptyText = batch.run_mode === "offline"
+    ? "このバッチはモデルを呼び出していません。オフライン評価はローカルのハッシュ Embedding と根拠の提示だけで回答するため、Token と費用は 0 です。"
+    : "このバッチにモデル呼び出しの記録はありません。";
+  const groups = result.groups.map((group) => {
+    const tokens = group.unknown_token_calls > 0
+      ? `Token 判明分 ${group.known_token_calls > 0 ? group.known_total_tokens : "なし"}（不明 ${group.unknown_token_calls} 件）`
+      : `Token ${group.total_tokens}`;
+    const [cost, note] = costSummary(group);
+    return collapsibleGroup(`${group.date.replaceAll("-", "/")}・${group.model || "モデル名不明"}`,
+      [group.provider || "提供元不明", callText(group), tokens, `費用 ${group.unknown_cost_calls > 0 || group.known_costs.length > 1 ? note : cost}`],
+      callsTable(batch.run_id, group.calls));
+  });
+  return [fields, groupSection("日付（JST）・モデル別", groups, emptyText)];
+}
+
+function callText(result) {
+  return `${result.model_calls} 回${result.retries > 0 ? `（うち再試行 ${result.retries} 回）` : ""}`;
+}
+
+function callsTable(batchId, calls) {
+  const { wrap, body } = dataTable([
+    "問題番号", "処理", "試行", "結果", "用量の種類", "入力 Token", "出力 Token", "合計 Token", "課金量", "費用", "価格バージョン", "開始時刻（JST）"]);
+  for (const call of calls) {
+    const row = createElement("tr");
+    const cell = createElement("td");
+    // 同じ問題の再試行を区別するため、行は Span で特定する。
+    cell.append(detailButton(lists.usage, call.span_id, call.case_id,
+      `問題 ${call.case_id}（${call.repetition} 回目）の${stageLabel(call.operation, "model_call")}の実行記録を開く`,
+      `#usage/${batchId}/${call.trace_id}`));
+    const outcome = createElement("td", "trace-result-cell");
+    outcome.append(traceStatus(call.status));
+    if (call.reason) outcome.append(createElement("small", "trace-reason", reasonLabel(call.reason)));
+    row.append(cell, ...[stageLabel(call.operation, "model_call"), call.retry_index > 0 ? `再試行 ${call.retry_index}` : "初回"].map(
+      (text) => createElement("td", "", text)), outcome, ...[
+      { actual: "実測", estimated: "推定" }[call.usage_kind] || "不明",
+      displayValue(call.input_tokens), displayValue(call.output_tokens), displayValue(call.total_tokens),
+      `${call.billed_units == null ? "不明" : formatDecimal(call.billed_units)}（単位：${displayValue(call.billing_unit)}）`,
+      displayCost(call.cost_amount, call.currency), displayValue(call.price_version), formatTraceTime(call.started_at),
+    ].map((text) => createElement("td", "", text)));
+    body.append(row);
   }
-  dashboardContent.replaceChildren(...parts);
-  lists.dashboard.shownBatchId = batch.run_id;
+  return wrap;
+}
+
+function renderErrors(result) {
+  const { batch, outcomes } = result;
+  const cards = createElement("div", "metric-grid");
+  const share = (count) => result.requests ? `全 ${result.requests} 件の ${(count / result.requests * 100).toFixed(1)}%` : "対象なし";
+  cards.append(
+    metricCard("システムエラー", `${outcomes.system_error} 件`, [share(outcomes.system_error)]),
+    metricCard("権限拒否", `${outcomes.permission_denied} 件`, [share(outcomes.permission_denied)]),
+    metricCard("正常拒否", `${outcomes.refusal} 件`, [share(outcomes.refusal), "根拠不足で回答を見送ったもので、エラーではありません。"]),
+    metricCard("成功", `${outcomes.success} 件`, [share(outcomes.success), "再試行で回復したリクエストを含みます。"]),
+  );
+  revealItem = revealGroups;
+  const statuses = { system_error: "システムエラー", permission_denied: "権限拒否", refusal: "回答見送り" };
+  const table = (prefix, cases) => {
+    const { wrap, body } = casesTable();
+    body.append(...cases.map((item) => caseRow(lists.errors, `${prefix}-${item.trace_id}`, batch.run_id, item)));
+    return wrap;
+  };
+  const groups = result.groups.map((group, index) => collapsibleGroup(
+    `${statuses[group.status] || group.status}：${reasonLabel(group.reason)}`, [`${group.cases.length} 件`],
+    table(`outcome${index}`, group.cases)));
+  const stages = result.stage_reasons.map((item, index) => collapsibleGroup(
+    `${stageLabel(item.stage, item.kind)}：${reasonLabel(item.reason)}`,
+    [`${item.occurrences} 回・対象 ${item.cases.length} 件`, `最終結果：${outcomeText(item.outcomes)}`],
+    table(`stage${index}`, item.cases)));
+  return [cards,
+    groupSection("最終結果の理由", groups, "回答見送り・権限拒否・システムエラーはありません。",
+      "一つのリクエストは、最終結果で一度だけ数えます。"),
+    groupSection("途中のステージで記録された理由", stages, "最終結果と異なる理由の記録はありません。",
+      "上の件数には加えていません。再試行で回復したものや、検索結果がなく回答を見送ったものを確認できます。"),
+  ];
 }
 
 // 最初は最近の分だけを表示し、残りも同じ表からすべて開けるようにする。
@@ -576,13 +723,12 @@ function casesSection(batchId, cases) {
   const section = createElement("section", "dashboard-recent");
   const heading = createElement("h3", "", `リクエスト（新しい順に全 ${cases.length} 件）`);
   section.append(heading);
-  showAllCases = null;
   if (!cases.length) {
     section.append(createElement("p", "empty-state", "このバッチに記録された問題はありません。"));
     return section;
   }
   const { wrap, body } = casesTable();
-  const append = (items) => body.append(...items.map((item) => caseRow(batchId, item)));
+  const append = (items) => body.append(...items.map((item) => caseRow(lists.dashboard, item.trace_id, batchId, item)));
   append(cases.slice(0, recentCases));
   section.append(wrap);
   if (cases.length > recentCases) {
@@ -591,14 +737,17 @@ function casesSection(batchId, cases) {
     heading.textContent = `最近のリクエスト（新しい順に ${recentCases} / ${cases.length} 件）`;
     const more = createElement("button", "dashboard-more", `残り ${rest.length} 件を表示`);
     more.type = "button";
-    showAllCases = () => {
-      showAllCases = null;
+    const showAll = () => {
+      if (more.hidden) return;
       append(rest);
       more.hidden = true;
       heading.textContent = complete;
     };
+    revealItem = (position) => {
+      if (!lists.dashboard.buttons.has(position.traceId)) showAll();
+    };
     more.addEventListener("click", () => {
-      showAllCases?.();
+      showAll();
       lists.dashboard.buttons.get(rest[0].trace_id).focus({ preventScroll: true });
     });
     section.append(more);
@@ -607,11 +756,15 @@ function casesSection(batchId, cases) {
 }
 
 function casesTable() {
+  return dataTable(["問題番号", "繰り返し", "開始時刻（JST）", "処理時間", "結果"]);
+}
+
+function dataTable(columns) {
   const wrap = createElement("div", "history-table-wrap");
   const table = createElement("table", "history-table");
   const head = createElement("thead");
   const headings = createElement("tr");
-  for (const text of ["問題番号", "繰り返し", "開始時刻（JST）", "処理時間", "結果"]) {
+  for (const text of columns) {
     const heading = createElement("th", "", text);
     heading.scope = "col";
     headings.append(heading);
@@ -624,11 +777,11 @@ function casesTable() {
   return { wrap, body };
 }
 
-function caseRow(batchId, item) {
+function caseRow(list, key, batchId, item) {
   const row = createElement("tr");
   const cell = createElement("td");
-  cell.append(detailButton(lists.dashboard, item.trace_id, item.case_id,
-    `問題 ${item.case_id}（${item.repetition} 回目）の実行記録を開く`, `#dashboard/${batchId}/${item.trace_id}`));
+  cell.append(detailButton(list, key, item.case_id,
+    `問題 ${item.case_id}（${item.repetition} 回目）の実行記録を開く`, `${list.hash}/${batchId}/${item.trace_id}`));
   const outcome = createElement("td", "trace-result-cell");
   outcome.append(traceStatus(item.status));
   if (item.reason) outcome.append(createElement("small", "trace-reason", item.reason));
@@ -637,11 +790,18 @@ function caseRow(batchId, item) {
   return row;
 }
 
-async function loadDashboard() {
-  const list = lists.dashboard;
-  const generation = ++list.generation;
+// タブは表示中のバッチを引き継ぐ。
+function updateTabs(batchId) {
+  for (const page of boardPages) {
+    page.tab.href = page.hash + (batchId && `/${batchId}`);
+    page.tab.setAttribute("aria-current", page === currentList ? "page" : "false");
+  }
+}
+
+async function loadBoard(list) {
+  const generation = ++boardGeneration;
   const requestGeneration = identityGeneration;
-  const isStale = () => requestGeneration !== identityGeneration || generation !== list.generation;
+  const isStale = () => requestGeneration !== identityGeneration || generation !== boardGeneration;
   const requested = list.batchId;
   const message = (text) => dashboardContent.replaceChildren(createElement("p", "empty-state", text));
   const get = async (url) => {
@@ -649,10 +809,18 @@ async function loadDashboard() {
     if (!response.ok) throw new Error(await responseError(response));
     return response.json();
   };
-  list.buttons.clear();
+  // 三つのページは同じ領域を使うため、他のページの行も残っていない。
+  for (const page of boardPages) {
+    page.buttons.clear();
+    page.shownBatchId = "";
+  }
   list.loadedBatchId = requested;
-  list.shownBatchId = "";
-  showAllCases = null;
+  revealItem = null;
+  dashboardTable = null;
+  dashboardGroups = [];
+  document.querySelector("#dashboard-title").textContent = list.title;
+  document.querySelector("#dashboard-description").textContent = list.description;
+  updateTabs(requested);
   dashboardFeedback.textContent = "";
   message("評価バッチを取得しています…");
   try {
@@ -664,9 +832,17 @@ async function loadDashboard() {
     if (!batches.length) return message("評価バッチはまだありません。評価コマンドに --trace-db を付けて実行すると記録されます。");
     const selected = requested || (batches.find((batch) => batch.status === "completed") || batches[0]).run_id;
     dashboardBatch.value = selected;
-    const result = await get(`/api/dashboard/batches/${encodeURIComponent(selected)}`);
+    updateTabs(selected);
+    const result = await get(`/api/dashboard/batches/${encodeURIComponent(selected)}${list.path}`);
     if (isStale()) return;
-    renderDashboard(result);
+    const parts = list.render(result);
+    const { status, run_id: shownBatchId } = result.batch;
+    if (status !== "completed") {
+      parts.unshift(createElement("p", "dashboard-notice",
+        `このバッチは${{ running: "実行中です", failed: "途中で失敗しました" }[status] || `${status} の状態です`}。記録済みの分だけを集計しています。`));
+    }
+    dashboardContent.replaceChildren(...parts);
+    list.shownBatchId = shownBatchId;
     restoreListPosition();
   } catch (error) {
     if (isStale()) return;
@@ -862,15 +1038,15 @@ backButton.addEventListener("click", () => {
   return updatePageView();
 });
 
-for (const [selector, list] of [["#refresh-traces", lists.history], ["#refresh-dashboard", lists.dashboard]]) {
+for (const selector of ["#refresh-traces", "#refresh-dashboard"]) {
   document.querySelector(selector).addEventListener("click", () => {
     // ボタンへのフォーカス移動は、一覧の表示を求める操作の一部とみなす。
     focusMoved = false;
-    return list.load();
+    return currentList.load();
   });
 }
 dashboardBatch.addEventListener("change", () => {
-  window.history.pushState(null, "", `#dashboard/${dashboardBatch.value}`);
+  window.history.pushState(null, "", `${currentList.hash}/${dashboardBatch.value}`);
   return updatePageView();
 });
 window.addEventListener("focusout", ({ target }) => {
@@ -890,8 +1066,8 @@ window.addEventListener("keydown", (event) => {
 function pageRoute(hash) {
   const history = hash.match(/^#request-history(?:\/([\w-]+))?$/);
   if (history) return { list: lists.history, batchId: "", traceId: history[1] };
-  const dashboard = hash.match(/^#dashboard(?:\/([\w-]+)(?:\/([\w-]+))?)?$/);
-  if (dashboard) return { list: lists.dashboard, batchId: dashboard[1] || "", traceId: dashboard[2] };
+  const board = hash.match(/^#(dashboard|usage|errors)(?:\/([\w-]+)(?:\/([\w-]+))?)?$/);
+  if (board) return { list: lists[board[1]], batchId: board[2] || "", traceId: board[3] };
   return null;
 }
 
@@ -918,12 +1094,12 @@ function updatePageView() {
     // 読み込み中の一覧には位置がないため、保存済みの値を使う。
     // 別のバッチの一覧が見えている場合も、その位置で上書きしない。
     const listReady = !list.view.hidden && list.buttons.size > 0 && list.shownBatchId === route.batchId;
-    listPosition = listReady ? currentListPosition(traceId) : saved || null;
+    listPosition = listReady ? currentListPosition(saved?.traceId || traceId) : saved || null;
     if (listReady && saved) window.history.replaceState({ listPosition }, "");
     return openTraceDetail(traceId);
   }
   closeTraceDetail();
-  for (const other of Object.values(lists)) other.view.hidden = other !== list;
+  for (const { view } of Object.values(lists)) view.hidden = view !== list?.view;
   focusMoved = false;
   if (!list) return;
   // 残っている一覧が別のバッチなら、取得し直す。

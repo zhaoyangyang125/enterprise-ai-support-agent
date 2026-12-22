@@ -438,3 +438,220 @@ test('応答が逆順に届いても、最後に選んだバッチだけを表�
   const texts = flatten(get('#dashboard-content'));
   assert.ok(texts.includes(OLD_RUN) && !texts.includes(RUN));
 });
+
+const usageTotals = (overrides = {}) => ({
+  model_calls: 0, retries: 0, total_tokens: 0, known_total_tokens: 0, known_token_calls: 0, unknown_token_calls: 0,
+  cost_amount: '0', currency: null, known_costs: [], unknown_cost_calls: 0, ...overrides });
+const modelCall = (span_id, overrides = {}) => ({
+  span_id, trace_id: 'trace-Q01', case_id: 'Q01', repetition: 1, operation: 'answer_generation', status: 'success',
+  reason: null, retry_index: 0, started_at: '2026-12-22T13:04:00Z', usage_kind: 'actual', input_tokens: 10, output_tokens: 5,
+  total_tokens: 15, billing_unit: 'token', billed_units: '15.00000000', cost_amount: '0.000000750', currency: 'USD',
+  price_version: 'v1', ...overrides });
+const usage = () => ({
+  batch: batch(RUN, { run_mode: 'live' }),
+  ...usageTotals({ model_calls: 3, retries: 1, total_tokens: null, known_total_tokens: 15, known_token_calls: 1,
+    unknown_token_calls: 1, cost_amount: null, known_costs: [{ currency: 'JPY', amount: '2' }, { currency: 'USD', amount: '0.00000075' }],
+    unknown_cost_calls: 1 }),
+  groups: [
+    { date: '2026-12-23', provider: 'other', model: 'ranker', calls: [modelCall('span-rank', {
+      operation: 'rerank', trace_id: 'trace-Q02', case_id: 'Q02', input_tokens: null, output_tokens: null, total_tokens: null,
+      billing_unit: 'search', billed_units: '1', cost_amount: '2', currency: 'JPY' })],
+    ...usageTotals({ model_calls: 1, cost_amount: '2', currency: 'JPY', known_costs: [{ currency: 'JPY', amount: '2' }] }) },
+    { date: '2026-12-22', provider: 'test', model: 'chat', calls: [
+      modelCall('span-timeout', { status: 'system_error', reason: 'model_timeout', usage_kind: 'unknown', input_tokens: null,
+        output_tokens: null, total_tokens: null, billed_units: null, cost_amount: null }),
+      modelCall('span-retry', { retry_index: 1 })],
+    ...usageTotals({ model_calls: 2, retries: 1, total_tokens: null, known_total_tokens: 15, known_token_calls: 1,
+      unknown_token_calls: 1, cost_amount: null, known_costs: [{ currency: 'USD', amount: '0.00000075' }], unknown_cost_calls: 1 }) },
+  ],
+});
+const errorCase = (case_id, status, reason) => ({
+  trace_id: `trace-${case_id}`, case_id, repetition: 1, status, reason, started_at: '2026-12-22T13:04:00Z', duration_ms: 1 });
+const errors = () => ({
+  batch: batch(RUN), requests: 5, outcomes: { success: 2, refusal: 1, permission_denied: 1, system_error: 1 },
+  groups: [
+    { status: 'system_error', reason: 'external_service_error', cases: [errorCase('Q05', 'system_error', 'external_service_error')] },
+    { status: 'permission_denied', reason: 'permission_denied', cases: [errorCase('Q04', 'permission_denied', 'permission_denied')] },
+    { status: 'refusal', reason: 'insufficient_evidence', cases: [errorCase('Q03', 'refusal', 'insufficient_evidence')] },
+  ],
+  stage_reasons: [
+    { stage: 'answer_generation', kind: 'model_call', status: 'system_error', reason: 'model_timeout', occurrences: 2,
+      outcomes: { success: 1, refusal: 0, permission_denied: 0, system_error: 0 }, cases: [errorCase('Q02', 'success', null)] },
+    { stage: 'retrieval', kind: 'stage', status: 'success', reason: 'empty_retrieval', occurrences: 1,
+      outcomes: { success: 0, refusal: 1, permission_denied: 0, system_error: 0 }, cases: [errorCase('Q03', 'refusal', 'insufficient_evidence')] },
+  ],
+});
+
+// 三つのページを返すサーバー。
+function boardServer(options = {}) {
+  const base = server(options);
+  const pages = { usage: options.usage || usage(), errors: options.errors || errors() };
+  return { ...base, fetch: async (url, request) => {
+    const [, page] = url.match(/\/batches\/[^/]+\/(usage|errors)$/) || [];
+    const response = await base.fetch(url, request);
+    if (!page) return response;
+    return { ok: true, json: async () => ({ ...pages[page], batch: { ...pages[page].batch, run_id: url.split('/').at(-2) } }) };
+  } };
+}
+const groupsOf = (get) => find(get('#dashboard-content'), (node) => node.className === 'dashboard-group');
+const heading = (group) => group.children[0].children.map((node) => node.textContent);
+const cells = (group) => find(group, (node) => node.tag === 'tbody')[0].children.map(
+  (row) => row.children.map((cell) => flatten(cell).join(' ')));
+
+test('トークン・費用を日付とモデルで集計し、一回ごとの記録まで表示する', async () => {
+  const { fetch, dashboardCalls } = boardServer();
+  const { get, show } = harness(fetch);
+  await show('#usage');
+  assert.deepEqual(dashboardCalls(), ['/api/dashboard/batches', `/api/dashboard/batches/${RUN}/usage`]);
+  assert.equal(get('#dashboard-title').textContent, 'トークン・費用');
+  const [rank, chat] = groupsOf(get);
+  assert.deepEqual(heading(rank), ['2026/12/23・ranker', 'other', '1 回', 'Token 0', '費用 JPY 2']);
+  assert.deepEqual(heading(chat), ['2026/12/22・chat', 'test', '2 回（うち再試行 1 回）', 'Token 判明分 15（不明 1 件）',
+    '費用 判明分 USD 0.00000075（ほか不明 1 件）']);
+  const [timeout, retry] = cells(chat);
+  assert.deepEqual(timeout, ['Q01', 'モデルによる回答生成', '初回', 'システムエラー モデルの応答待ち時間超過（model_timeout）', '不明',
+    '不明', '不明', '不明', '不明（単位：token）', '不明', 'v1', '2026/12/22 22:04:00']);
+  assert.deepEqual(retry, ['Q01', 'モデルによる回答生成', '再試行 1', '成功', '実測', '10', '5', '15', '15（単位：token）',
+    'USD 0.00000075', 'v1', '2026/12/22 22:04:00']);
+  assert.equal(cells(rank)[0][1], 'モデルによる再順位付け');
+  const fields = Object.fromEntries(find(get('#dashboard-content'), (node) => node.className === 'trace-field').map(
+    (field) => field.children.map((node) => node.textContent)));
+  assert.equal(fields['モデル呼び出し'], '3 回（うち再試行 1 回）');
+  assert.equal(fields['合計 Token'], '不明');
+  assert.equal(fields['合計費用'], '不明');
+  assert.equal(fields['判明分の費用小計'], 'JPY 2、USD 0.00000075（ほか不明 1 件）');
+});
+
+test('モデル呼び出しがない場合は、実行方式に応じて理由を説明する', async () => {
+  for (const [run_mode, message] of [['offline', /オフライン評価は.*Token と費用は 0/], ['live', /モデル呼び出しの記録はありません/]]) {
+    const { get, show } = harness(boardServer({ usage: { batch: batch(RUN, { run_mode }), ...usageTotals(), groups: [] } }).fetch);
+    await show('#usage');
+    assert.ok(flatten(get('#dashboard-content')).some((text) => message.test(text)), run_mode);
+    assert.equal(groupsOf(get).length, 0);
+  }
+});
+
+test('最終結果は一度だけ数え、途中の理由は別に示す', async () => {
+  const { get, show } = harness(boardServer().fetch);
+  await show('#errors');
+  assert.equal(get('#dashboard-title').textContent, 'エラー分析');
+  const shown = cards(get);
+  assert.deepEqual(Object.entries(shown).map(([label, [value]]) => [label, value]), [
+    ['システムエラー', '1 件'], ['権限拒否', '1 件'], ['正常拒否', '1 件'], ['成功', '2 件']]);
+  assert.match(shown['正常拒否'].join(' '), /20\.0%.*エラーではありません/);
+  assert.match(shown['成功'].join(' '), /再試行で回復/);
+  assert.deepEqual(groupsOf(get).map(heading), [
+    ['システムエラー：外部サービスのエラー（external_service_error）', '1 件'],
+    ['権限拒否：権限なし（permission_denied）', '1 件'],
+    ['回答見送り：根拠不足（insufficient_evidence）', '1 件'],
+    ['モデルによる回答生成：モデルの応答待ち時間超過（model_timeout）', '2 回・対象 1 件',
+      '最終結果：成功 1・回答見送り 0・システムエラー 0'],
+    ['検索：検索結果なし（empty_retrieval）', '1 回・対象 1 件', '最終結果：成功 0・回答見送り 1・システムエラー 0']]);
+  assert.ok(flatten(get('#dashboard-content')).some((text) => /上の件数には加えていません/.test(text)));
+});
+
+test('エラーがないバッチでは空であることを示す', async () => {
+  const { get, show } = harness(boardServer({ errors: { batch: batch(RUN), requests: 0,
+    outcomes: { success: 0, refusal: 0, permission_denied: 0, system_error: 0 }, groups: [], stage_reasons: [] } }).fetch);
+  await show('#errors');
+  const texts = flatten(get('#dashboard-content'));
+  assert.ok(texts.includes('回答見送り・権限拒否・システムエラーはありません。'));
+  assert.equal(cards(get)['システムエラー'][1], '対象なし');
+});
+
+test('タブは表示中のバッチを引き継ぎ、選択したバッチも同じページに反映する', async () => {
+  const { fetch, dashboardCalls } = boardServer();
+  const { context, get, show } = harness(fetch);
+  await show('#dashboard');
+  assert.equal(get('#tab-usage').href, `#usage/${RUN}`);
+  assert.equal(get('#tab-dashboard').attributes['aria-current'], 'page');
+  await show(get('#tab-usage').href);
+  assert.equal(get('#tab-usage').attributes['aria-current'], 'page');
+  assert.equal(get('#tab-dashboard').attributes['aria-current'], 'false');
+  get('#dashboard-batch').value = OLD_RUN;
+  await get('#dashboard-batch').events.change();
+  await settle();
+  assert.equal(context.window.location.hash, `#usage/${OLD_RUN}`);
+  assert.equal(dashboardCalls().at(-1), `/api/dashboard/batches/${OLD_RUN}/usage`);
+  assert.equal(get('#tab-errors').href, `#errors/${OLD_RUN}`);
+  await get('#refresh-dashboard').events.click();
+  assert.equal(dashboardCalls().at(-1), `/api/dashboard/batches/${OLD_RUN}/usage`);
+});
+
+test('同じ Trace の複数の行を区別し、開いていた行と折りたたみを復元する', async () => {
+  const { fetch } = boardServer();
+  const app = harness(fetch);
+  await app.show('#usage');
+  const [, chat] = groupsOf(app.get);
+  chat.open = true;
+  app.context.window.scrollY = 333;
+  const buttons = () => find(groupsOf(app.get)[1], (node) => node.className === 'trace-open-button');
+  await buttons()[1].events.click();
+  assert.equal(app.context.window.location.hash, `#usage/${RUN}/trace-Q01`);
+  assert.equal(app.get('#back-to-history').textContent, '← トークン・費用に戻る');
+  const { state } = app.history;
+  await app.get('#back-to-history').events.click();
+  assert.equal(app.context.window.scrollY, 333);
+  assert.deepEqual(buttons().map((button) => Boolean(button.focused)), [false, true]);
+
+  // 再読み込み後は折りたたまれているため、開き直してから復元する。
+  const reloaded = harness(fetch);
+  reloaded.history.replaceState(null, '', '#usage');
+  reloaded.history.pushState(state, '', `#usage/${RUN}/trace-Q01`);
+  await reloaded.context.window.events.hashchange();
+  await reloaded.history.back();
+  await settle();
+  const groups = groupsOf(reloaded.get);
+  assert.deepEqual(groups.map((group) => Boolean(group.open)), [false, true]);
+  assert.equal(find(groups[1], (node) => node.className === 'trace-open-button')[1].focused, true);
+  assert.equal(reloaded.context.window.scrollY, 333);
+});
+
+test('最終結果と途中の理由に同じ問題があっても、開いた側の行へ戻る', async () => {
+  const { get, show } = harness(boardServer().fetch);
+  await show('#errors');
+  const button = (index) => find(groupsOf(get)[index], (node) => node.className === 'trace-open-button')[0];
+  await button(4).events.click();
+  assert.equal(get('#back-to-history').textContent, '← エラー分析に戻る');
+  await get('#back-to-history').events.click();
+  assert.equal(Boolean(button(2).focused), false);
+  assert.equal(button(4).focused, true);
+});
+
+test('別のページの位置と遅れた応答を持ち込まない', async () => {
+  const pending = [];
+  const { fetch } = boardServer();
+  const { context, get, show, history } = harness((url, options) => url.endsWith('/usage')
+    ? new Promise((resolve) => pending.push(() => resolve(fetch(url, options)))) : fetch(url, options));
+  await show('#errors');
+  context.window.scrollY = 700;
+  await find(groupsOf(get)[0], (node) => node.className === 'trace-open-button')[0].events.click();
+  history.pushState(null, '', '#usage');
+  void context.window.events.hashchange();
+  await settle();
+  await show('#errors');
+  pending.forEach((release) => release());
+  await settle();
+  assert.equal(get('#dashboard-title').textContent, 'エラー分析');
+  assert.equal(groupsOf(get).length, 5);
+  assert.equal(get('#dashboard').hidden, false);
+});
+
+test('費用とエラーのページでも、身份変更と権限拒否で以前の内容を残さない', async () => {
+  for (const page of ['usage', 'errors']) {
+    let denied = false;
+    const { fetch } = boardServer();
+    const { context, get, show } = harness(async (url, options) => denied && url.startsWith('/api/dashboard')
+      ? { ok: false, status: 403, json: async () => ({ detail: 'Trace administration permission is required.' }) } : fetch(url, options));
+    await show(`#${page}/${RUN}`);
+    assert.ok(groupsOf(get).length > 0);
+    denied = true;
+    get('#role-ids').events.input();
+    assert.equal(context.window.location.hash, `#${page}`);
+    assert.equal(get('#dashboard-content').children.length, 0);
+    assert.equal(get('#tab-usage').href, '#usage');
+    await get('#refresh-dashboard').events.click();
+    assert.ok(flatten(get('#dashboard-content')).some((text) => /ADMIN 権限が必要/.test(text)));
+    assert.equal(groupsOf(get).length, 0);
+  }
+});
