@@ -121,6 +121,8 @@ EC2 上のアプリケーションが起動し、リクエストを受けた時�
 
 > **評価と本番の検索方式の違い**　評価スクリプト（`run_corpus_evaluation`・`eval_toyota`・`eval_hokan`）は、既定で全件を比較する **exact** 検索を使います。インデックスを作り直しても同じ結果になり、変更の前後を比べられるためです。アプリケーション本体は近似検索の **HNSW** を使い、作り直すと候補や順位が変わることがあります。exact の値は本番の検索結果を保証しません。以下の表は exact の導入前に HNSW で測定した記録で、測り直していません。詳細は[検索方式と評価の設定](docs/evaluation/real_corpus_evaluation_report.md#検索方式と評価の設定)を参照してください。
 
+評価の各問を記録するには、業務 DB と別のファイルを指定します。例：`python -m scripts.run_corpus_evaluation --trace-db evaluation_traces.db`。省略時は記録しません。[実行方法とバッチの比較](docs/evaluation/real_corpus_evaluation_report.md#評価トレースの記録)を参照してください。
+
 ### PRIUS 取扱書での Embedding 比較
 
 PRIUS 1冊（854チャンク）に対し、手作業で[31問の評価セット](docs/evaluation/toyota_prius_questions.csv)を作成しました。内訳は日本語26問（回答可能18問・対象外8問）、中国語5問（回答可能4問・対象外1問）です。両方式とも **ベクトル検索＋BM25＋RRF** を使用し、Hash と DashScope の `qwen3.7-text-embedding-flash` を別々の Chroma コレクションで比較しました。

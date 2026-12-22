@@ -6,6 +6,8 @@ __pycache__/
 pytest_*/
 .venv/
 business.db
+evaluation_traces*.db
+evaluation_traces*.db-*
 build/
 dist/
 *.egg-info/

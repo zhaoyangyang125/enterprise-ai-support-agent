@@ -2,6 +2,7 @@
 
 Usage (repo root, venv active; run scripts.import_hokan first):
     python scripts/eval_hokan.py [--verbose]
+    python -m scripts.eval_hokan --trace-db evaluation_traces.db --repeat 3    # also record every question as a trace
 
 CSV columns: id, lang, question, expected, should_answer, note
 - expected: "S042:2|H032:2" = file stem and paragraph number (paragraph optional). Any one match counts.
@@ -14,6 +15,7 @@ Results are for this small hand-written list only; do not read them as general a
 import argparse
 import csv
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -26,6 +28,15 @@ from app.dependencies import (
     get_rag_minimum_score,
     get_retrieval_repository,
     get_vector_repository,
+)
+from app.evaluation.trace_recorder import (
+    RetrievalProbe,
+    access_scope,
+    add_trace_arguments,
+    check_trace_arguments,
+    print_batch,
+    record_batch,
+    text_file_sha256,
 )
 from app.repositories.document_access_repository import SqlAlchemyDocumentAccessRepository
 from app.services.authorization_service import AuthorizationService
@@ -51,7 +62,7 @@ def matches(document_id: str, section: str | None, expected: list[tuple[str, int
                for doc, para in expected)
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     sys.stdout.reconfigure(encoding="utf-8")
     ap = argparse.ArgumentParser()
     ap.add_argument("--csv", type=Path, default=DEFAULT_CSV)
@@ -59,30 +70,50 @@ def main() -> None:
     ap.add_argument("--verbose", action="store_true")
     ap.add_argument("--search-mode", choices=("exact", "hnsw"), default="exact",
                     help="exact: reproducible across index rebuilds; hnsw: the approximate search used in production")
-    args = ap.parse_args()
+    add_trace_arguments(ap)
+    args = ap.parse_args(argv)
+    check_trace_arguments(ap, args)
 
     vector = get_vector_repository().with_search_mode(args.search_mode)
     hybrid = get_retrieval_repository(vector)
     rows = list(csv.DictReader(args.csv.open(encoding="utf-8", newline="")))
+    probe = RetrievalProbe(hybrid)
+    embedding_mode = os.getenv("RAG_EMBEDDING_MODE", "hash").strip().lower()
     results = []
-    with SessionFactory() as session:
+    with SessionFactory() as session, record_batch(
+        args.trace_db, source="hokan", dataset_version="questions-v1", dataset_sha256=text_file_sha256(args.csv)
+    ) as batch:
         auth = AuthorizationService(SqlAlchemyDocumentAccessRepository(session))
-        allowed = auth.get_readable_document_version_ids(CurrentUser(user_id=args.user, department_id="D-SALES"))
-        service = RagService(auth, hybrid, EvidenceOnlyAnswerGenerator(),
+        service = RagService(auth, probe, EvidenceOnlyAnswerGenerator(),
                              minimum_score=get_rag_minimum_score(),
                              minimum_keyword_match_ratio=get_rag_minimum_keyword_match_ratio(),
                              context_expander=build_context_expander(vector))
         user = CurrentUser(user_id=args.user, department_id="D-SALES")
-        for row in rows:
-            expected = parse_expected(row["expected"])
-            retrieved = hybrid.search(row["question"], allowed, 5)
-            rank = next((i for i, c in enumerate(retrieved, 1)
-                         if matches(c.document_id, c.section, expected)), None)
-            answer = service.answer(row["question"], user)
-            results.append({**row, "rank": rank, "evidence": answer.evidence_found,
-                            "linked": any(matches(s.document_id, s.section, expected) for s in answer.sources),
-                            "top": [(c.document_id.removeprefix("HOKAN-"), (c.section or "").split(" / ")[-1])
-                                    for c in retrieved[:3]]})
+        batch.start({
+            "run_mode": "offline" if embedding_mode == "hash" and hybrid.retrieval_config()["reranker"] is None else "live",
+            "retrieval": hybrid.retrieval_config(),
+            "embedding": embedding_mode,
+            "access_scope": access_scope(auth.get_readable_document_version_ids(user)),
+            "answer": "evidence",
+            "minimum_score": service._minimum_score,
+            "minimum_keyword_match_ratio": service._minimum_keyword_match_ratio,
+            "context_expansion": os.getenv("RAG_CONTEXT_EXPANSION", "on").strip().lower(),
+        })
+        for repetition in range(1, args.repeat + 1):
+            for row in rows:
+                expected = parse_expected(row["expected"])
+                with batch.case(row["id"], repetition) as case:
+                    answer = service.answer(row["question"], user)
+                    retrieved = probe.take()
+                    case.finish(answer.evidence_found, retrieved)
+                if repetition > 1:
+                    continue  # the report describes the first run; repetitions are compared through their traces
+                rank = next((i for i, c in enumerate(retrieved, 1)
+                             if matches(c.document_id, c.section, expected)), None)
+                results.append({**row, "rank": rank, "evidence": answer.evidence_found,
+                                "linked": any(matches(s.document_id, s.section, expected) for s in answer.sources),
+                                "top": [(c.document_id.removeprefix("HOKAN-"), (c.section or "").split(" / ")[-1])
+                                        for c in retrieved[:3]]})
 
     yes = [r for r in results if r["should_answer"] == "yes"]
     no = [r for r in results if r["should_answer"] == "no"]
@@ -101,6 +132,7 @@ def main() -> None:
         for r in no:
             if r["evidence"]:
                 print(f"  {r['id']} NOT refused | {r['question']}")
+    print_batch(batch.summary)
 
 
 if __name__ == "__main__":

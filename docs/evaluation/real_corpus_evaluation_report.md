@@ -138,7 +138,7 @@ exact是逐个比较的精确检索，用于小规模离线回归；正式应用
 
 | 評価スクリプト | exact（既定） | HNSW で測る方法 |
 |---|---|---|
-| `scripts.run_corpus_evaluation` | 指定不要 | Python から `run_corpus_evaluation(search_mode="hnsw")` |
+| `scripts.run_corpus_evaluation` | 指定不要 | `--search-mode hnsw` |
 | `scripts.eval_toyota`、`scripts/eval_hokan.py` | 指定不要 | `--search-mode hnsw` |
 | `app.evaluation.real_provider_suite`（有料 API。明示的に有効にした場合のみ実行） | 指定不要 | 切り替え用の引数なし |
 
@@ -166,3 +166,21 @@ Frontend: 4 passed, 0 failed
 ```
 
 Skip内訳は、明示実行が必要なGoogle OCR / Gemini Vision liveテスト2件と、正式アプリに含まれない任意の`practice`学習モジュール1件。警告2件はStarlette / httpxとAnyIOの非推奨APIに関するもので、今回の業務ロジック失敗ではない。
+
+### 評価トレースの記録
+
+リポジトリ直下で実行します。ローカル評価では `RAG_EMBEDDING_MODE=hash`、`RAG_ANSWER_MODE=evidence`、`RAG_RERANK_MODE=off` を使用してください。PRIUS と保安基準には、利用権のある資料を事前に取り込んだ専用の評価環境が必要です。企業サンプルは単独で実行できます。
+
+```bash
+python -m scripts.run_corpus_evaluation --trace-db evaluation_traces.db
+python -m scripts.eval_toyota --trace-db evaluation_traces.db
+python -m scripts.eval_hokan --trace-db evaluation_traces.db
+python -m app.evaluation.trace_recorder evaluation_traces.db
+python -m app.evaluation.trace_recorder evaluation_traces.db --run RUN_ID
+```
+
+最後のコマンドの `RUN_ID` は一覧にある実際のバッチ ID に置き換えます。記録先に業務 DB を指定しないでください。評価 DB と付随ファイルはローカルに保管し、コミットしません。CSV の ID 列には匿名の識別子だけを使います。
+
+`--repeat 3` は同じバッチで各問を 3 回実行します。企業サンプルでは毎回インデックスを再構築し、24 問の回答処理を記録します。別途行う検索比較は記録しません。通常のレポートは初回分です。モデル呼び出しがない場合、呼び出し数は 0 で、料金の通貨別内訳は空です。
+
+プロセス間の変動を調べるには、同じ DB に対して同じコマンドを別プロセスで複数回実行します。HNSW との比較には各評価コマンドに `--search-mode hnsw` を追加します。一覧の `ranking_variation` は問題セット、コード版、設定が一致した完了バッチ間の順位変化を示します。比較中は資料と索引の条件もそろえてください。

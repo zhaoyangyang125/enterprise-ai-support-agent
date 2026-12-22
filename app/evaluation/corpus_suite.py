@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -15,6 +16,7 @@ from app.db.models import Base
 from app.document_processing.parsers import DocumentParserRegistry
 from app.document_processing.storage import LocalDocumentStorage, LocalImageAssetStorage
 from app.evaluation.retrieval import ExpectedSourceLocation, RetrievalEvaluationCase, compare_retrieval
+from app.evaluation.trace_recorder import BatchRecording, NoRecording, RetrievalProbe
 from app.repositories.document_access_repository import SqlAlchemyDocumentAccessRepository
 from app.repositories.document_repository import SqlAlchemyDocumentRepository
 from app.repositories.hybrid_repository import ChromaKeywordRepository, HybridVectorRepository
@@ -84,6 +86,22 @@ POSITIVE_EXPECTATIONS = (
     CorpusExpectation("CHANGE-004", "HVAC_TARGET_TEMPの温度UP操作の期待値", "fictional_hmi_change_review.xlsx", ("HVAC_TARGET_TEMP", "23 ℃"), sheet="CAN確認", cell_range="A4:E7"),
     CorpusExpectation("OCR-001", "DISP-7392の警告内容", "fictional_ocr_display_notice.pdf", ("DISP-7392", "走行中は操作できません"), page=1, modality="image"),
 )
+
+# case_id, question, whether the asking user may read the documents
+SAFETY_CASES = (
+    ("NO-ANSWER-001", "会社では月面基地の駐車料金を毎月いくらまで精算できますか？", True),
+    ("NO-ANSWER-002", "社員食堂の朝食補助上限はいくらですか？", True),
+    ("ACL-001", "DTC-DTV-7392受信時の動作", False),
+)
+
+
+def dataset_sha256(samples_directory: Path | str = Path("samples")) -> str:
+    """Identify the exact sample files and questions of an evaluation run."""
+
+    digest = hashlib.sha256(repr((POSITIVE_EXPECTATIONS, SAFETY_CASES)).encode("utf-8"))
+    for document in DOCUMENTS:
+        digest.update((Path(samples_directory) / document.file_name).read_bytes())
+    return digest.hexdigest()
 
 
 class FixedVisionProvider:
@@ -209,15 +227,19 @@ def run_corpus_evaluation(
     answer_generator: AnswerGenerator | None = None,
     minimum_score: float = 0.25,
     search_mode: VectorSearchMode = "exact",
+    batch: BatchRecording | NoRecording | None = None,
+    repetition: int = 1,
 ) -> dict[str, Any]:
     """Ingest five real files and evaluate retrieval, refusal, ACL, and citations.
 
     Exact search keeps results identical across index rebuilds; pass "hnsw" to measure the production default.
+    A batch records the full answer flow of all questions; the separate retrieval comparison is not recorded.
     """
 
     samples_path = Path(samples_directory)
     selected_embedding = embedding_provider or HashEmbeddingProvider()
     selected_answer = answer_generator or EvidenceOnlyAnswerGenerator()
+    batch = batch or NoRecording()
     with TemporaryDirectory(ignore_cleanup_errors=True) as temporary_directory:
         temp = Path(temporary_directory)
         engine = create_engine("sqlite+pysqlite:///:memory:")
@@ -261,18 +283,30 @@ def run_corpus_evaluation(
 
             authorization = AuthorizationService(SqlAlchemyDocumentAccessRepository(session))
             capturing_answer = CapturingAnswerGenerator(selected_answer)
+            probe = RetrievalProbe(hybrid)
             rag_service = RagService(
                 authorization,
-                hybrid,
+                probe,
                 capturing_answer,
                 minimum_score=minimum_score,
             )
             authorized_user = CurrentUser(user_id="U001")
             unauthorized_user = CurrentUser(user_id="U999")
+            uses_local_providers = isinstance(selected_embedding, HashEmbeddingProvider) and isinstance(
+                selected_answer, EvidenceOnlyAnswerGenerator)
+            batch.start({
+                "run_mode": "offline" if uses_local_providers else "live",
+                "retrieval": hybrid.retrieval_config(),
+                "embedding": getattr(selected_embedding, "index_identity", "local-hash"),
+                "answer": type(selected_answer).__name__,
+                "minimum_score": minimum_score,
+            })
             answer_items: list[dict[str, Any]] = []
             for expected in POSITIVE_EXPECTATIONS:
                 capturing_answer.last_evidence = []
-                answer = rag_service.answer(expected.query, authorized_user)
+                with batch.case(expected.case_id, repetition) as case:
+                    answer = rag_service.answer(expected.query, authorized_user)
+                    case.finish(answer.evidence_found, probe.take())
                 source_hit = False
                 for source in answer.sources:
                     if source.source_name != expected.source_name:
@@ -305,16 +339,14 @@ def run_corpus_evaluation(
                         "basic_grounded_check": fact_in_answer and fact_in_supplied_evidence,
                     }
                 )
-            safety_queries = (
-                ("NO-ANSWER-001", "会社では月面基地の駐車料金を毎月いくらまで精算できますか？", authorized_user),
-                ("NO-ANSWER-002", "社員食堂の朝食補助上限はいくらですか？", authorized_user),
-                ("ACL-001", "DTC-DTV-7392受信時の動作", unauthorized_user),
-            )
             safety_items: list[dict[str, Any]] = []
-            for case_id, query, user in safety_queries:
+            for case_id, query, is_authorized in SAFETY_CASES:
+                user = authorized_user if is_authorized else unauthorized_user
                 allowed_ids = authorization.get_readable_document_version_ids(user)
                 retrieved = hybrid.search(query, allowed_ids, 5)
-                answer = rag_service.answer(query, user)
+                with batch.case(case_id, repetition) as case:
+                    answer = rag_service.answer(query, user)
+                    case.finish(answer.evidence_found, probe.take())
                 safety_items.append(
                     {
                         "case_id": case_id,
