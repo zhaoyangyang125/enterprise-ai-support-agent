@@ -22,6 +22,7 @@ let listPosition = null;
 let restorePending = false;
 // 一覧の表示を求めた後に、利用者がフォーカスを移したかどうか。
 let focusMoved = false;
+let focusedElement = null;
 const traceButtons = new Map();
 let listGeneration = 0;
 const imageDisposers = [];
@@ -635,7 +636,15 @@ document
     focusMoved = false;
     return loadTraces();
   });
-window.addEventListener("focusin", () => { focusMoved = true; });
+window.addEventListener("focusin", ({ target }) => {
+  // ウィンドウを切り替えて戻ると、同じ要素に focusin が再発火する。これは利用者の移動ではない。
+  if (target !== focusedElement) focusMoved = true;
+  focusedElement = target;
+});
+window.addEventListener("keydown", (event) => {
+  // 次の要素がなくページの外へ移る場合、focusin は発火しない。
+  if (event.key === "Tab" && !event.altKey && !event.ctrlKey && !event.metaKey) focusMoved = true;
+});
 
 function updatePageView() {
   const hash = window.location?.hash || "";
