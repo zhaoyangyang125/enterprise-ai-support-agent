@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import sys
 from concurrent.futures import Future, ThreadPoolExecutor
 from threading import Lock
 from datetime import UTC, datetime
@@ -147,12 +148,14 @@ class RequestTracingMiddleware:
         started = perf_counter()
         status_code = 500
         failed = False
-        error: Exception | None = None
+        error: BaseException | None = None
 
         async def send_with_trace_id(message: Message) -> None:
-            nonlocal status_code
+            nonlocal status_code, error
             if message["type"] == "http.response.start":
                 status_code = message["status"]
+                # Starlette sends an error response while still handling the exception that caused it.
+                error = sys.exc_info()[1]
                 MutableHeaders(scope=message)[TRACE_HEADER] = trace_id
             await send(message)
 
@@ -170,8 +173,7 @@ class RequestTracingMiddleware:
             if status_code == 422 and scope["state"].get("missing_identity"):
                 status, reason = "permission_denied", "permission_denied"
             elif status == "system_error":
-                # Handlers turn most errors into responses before they reach this middleware.
-                reason = tree.failure_reason(error or tree.escaped_error()) or reason
+                reason = tree.failure_reason(error) or reason
             method = scope["method"]
             await _save_request_trace(
                 scope,

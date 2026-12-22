@@ -36,16 +36,8 @@ class Capture:
                 if failed is error and span.status == "system_error" and span.reason:
                     return span.reason
             seen.add(id(error))
-            error = error.__cause__ or (None if error.__suppress_context__ else error.__context__)
-        return None
-
-    def escaped_error(self) -> Exception | None:
-        """The error that left the outermost stage last; None if an enclosing stage caught it and went on.
-
-        Used when a framework has already turned the error into a response.
-        """
-        if self.failures and self.failures[-1][1].parent_span_id == self.root_id:
-            return self.failures[-1][0]
+            # "from None" only hides the original error from tracebacks; it is still the cause.
+            error = error.__cause__ or error.__context__
         return None
 
 
