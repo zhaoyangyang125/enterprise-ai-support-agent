@@ -579,3 +579,125 @@ test("一覧を待つ間に身份変更した場合は、その後の一覧で�
   assert.equal(context.window.scrollY, 0);
   assert.notEqual(get("#trace-list").children[0].children[0].children[0].focused, true);
 });
+
+// 詳細から戻って一覧の応答を待っている状態を作る。focus() はブラウザーの focusin を再現する。
+async function returningToList() {
+  const pending = [];
+  const { context, get } = harness((url) => url === "/api/traces"
+    ? new Promise((resolve) => pending.push(resolve))
+    : Promise.resolve({ ok: true, json: async () => url.startsWith("/api/traces/") ? traceFixture : [] }));
+  const { history } = context.window;
+  const settle = () => new Promise(setImmediate);
+  history.replaceState(null, "", "#request-history");
+  history.pushState({ listPosition: { traceId: "trace-detail-1", top: 1662, left: 30 } }, "", "#request-history/trace-detail-1");
+  await context.window.events.hashchange();
+  void history.back();
+  const respond = async (ok = true) => {
+    pending.at(-1)({ ok, status: ok ? 200 : 500, json: async () => ok ? [traceFixture] : {} });
+    await settle();
+  };
+  const focus = (selector = "#user-id") => context.window.events.focusin?.({ target: get(selector) });
+  const press = (key, modifiers = {}) => context.window.events.keydown?.({ key, ...modifiers });
+  const refresh = () => { focus("#refresh-traces"); void get("#refresh-traces").events.click(); };
+  const state = () => ({
+    top: context.window.scrollY, left: get(".history-table-wrap").scrollLeft || 0,
+    focused: get("#trace-list").children[0].children[0].children[0].focused === true,
+  });
+  return { context, history, respond, focus, press, refresh, state };
+}
+
+const restored = { top: 1662, left: 30, focused: true };
+const untouched = { top: 0, left: 0, focused: false };
+
+test("一覧を待つ間に利用者がフォーカスを移した場合は、フォーカスも位置も動かさない", async () => {
+  const { respond, focus, refresh, state } = await returningToList();
+  focus();
+  await respond();
+  assert.deepEqual(state(), untouched);
+  // 復元は取り消し済みなので、後の更新で突然動くこともない。
+  refresh();
+  await respond();
+  assert.deepEqual(state(), untouched);
+});
+
+test("操作がない場合と、一覧を表示する操作の場合は、これまでどおり復元する", async () => {
+  const idle = await returningToList();
+  await idle.respond();
+  assert.deepEqual(idle.state(), restored);
+
+  // 「更新」のクリックでもフォーカスは移るが、一覧の表示を求める操作である。
+  const refreshed = await returningToList();
+  refreshed.refresh();
+  await refreshed.respond();
+  assert.deepEqual(refreshed.state(), restored);
+
+  const retried = await returningToList();
+  await retried.respond(false);
+  retried.refresh();
+  await retried.respond();
+  assert.deepEqual(retried.state(), restored);
+
+  const navigated = await returningToList();
+  for (const hash of ["#chat", "#request-history"]) {
+    navigated.focus();
+    navigated.history.pushState(null, "", hash);
+    void navigated.context.window.events.hashchange();
+  }
+  await navigated.respond();
+  assert.deepEqual(navigated.state(), restored);
+});
+
+test("更新を始めた後にフォーカスを移した場合も、利用者の操作を優先する", async () => {
+  const { respond, focus, refresh, state } = await returningToList();
+  refresh();
+  focus();
+  await respond();
+  assert.deepEqual(state(), untouched);
+});
+
+test("ウィンドウを切り替えて同じ要素に focusin が再発火しても、復元を取りやめない", async () => {
+  const refreshed = await returningToList();
+  refreshed.refresh();
+  refreshed.focus("#refresh-traces");
+  await refreshed.respond();
+  assert.deepEqual(refreshed.state(), restored);
+
+  const retried = await returningToList();
+  await retried.respond(false);
+  retried.refresh();
+  retried.focus("#refresh-traces");
+  await retried.respond();
+  assert.deepEqual(retried.state(), restored);
+
+  // 移した先の要素で再発火しても、移した事実は変わらない。
+  const moved = await returningToList();
+  moved.focus();
+  moved.focus();
+  await moved.respond();
+  assert.deepEqual(moved.state(), untouched);
+  // 元の要素に戻しても、利用者の操作を優先する。
+  const returned = await returningToList();
+  returned.refresh();
+  returned.focus();
+  returned.focus("#refresh-traces");
+  await returned.respond();
+  assert.deepEqual(returned.state(), untouched);
+});
+
+test("Tab でページの外へ移動した場合も復元せず、他のキーでは復元する", async () => {
+  for (const [key, modifiers, expected] of [
+    ["Tab", {}, untouched], ["Tab", { shiftKey: true }, untouched],
+    ["Tab", { altKey: true }, restored], ["Tab", { ctrlKey: true }, restored], ["Escape", {}, restored],
+  ]) {
+    const { respond, press, state } = await returningToList();
+    press(key, modifiers);
+    await respond();
+    assert.deepEqual(state(), expected, `${key} ${JSON.stringify(modifiers)}`);
+  }
+  // キーボードで「更新」まで移動して押した場合は、一覧の表示を求める操作である。
+  const { respond, press, refresh, state } = await returningToList();
+  press("Tab");
+  refresh();
+  await respond();
+  assert.deepEqual(state(), restored);
+});
