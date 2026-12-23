@@ -6,6 +6,7 @@ the server checks them and supplies every piece of source metadata.
 
 import json
 import re
+import unicodedata
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -44,7 +45,24 @@ CLAIM_SCHEMA: dict[str, object] = {
 }
 
 _FENCE = re.compile(r"\A```[a-zA-Z]*\s*(.*?)\s*```\Z", re.DOTALL)
-_STRUCTURED = re.compile(r"\A\s*(?:\{|\[\s*[\[{\"]|```)|[\"'](?:claims|text|evidence_numbers)[\"']\s*:")
+# Fillers classified as letters or symbols despite rendering as blanks.
+_BLANK_CHARACTERS = frozenset("\u115f\u1160\u2800\u3164\uffa0")
+_SURROGATE = re.compile("[\ud800-\udfff]")
+_ESCAPED_SPACE = re.compile(r"\\+[nrt]")
+_ESCAPED_CODE = re.compile(r"\\+u00(22|27|5b|7b)", re.IGNORECASE)
+_QUOTES = str.maketrans({"\\": None, "“": '"', "”": '"', "‘": "'", "’": "'"})
+# Matched after undoing escapes. Mentioning {ID}, ["A"] or a code fence in prose is not structured output.
+_STRUCTURED = re.compile(
+    r"""
+      \{ \s* (?P<q>["']) [^"'\n]* (?P=q) \s* :                      # {"any key":
+    | \{ \s* ["'] [^"'\n]* \Z                                       # {"cut off
+    | \{ \s* (?:claims|text|evidence_numbers|answer) \s* :         # {text: ...
+    | ["']? claims ["']? \s* : \s* \[
+    | evidence_numbers
+    | \A [\s"']* (?:```\w*\s*)? ["']* (?:\{\s*\Z | \[\s*(?:\Z | [\[{] | ["'][^\]]*\Z))
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
 
 
 @dataclass(frozen=True)
@@ -70,30 +88,45 @@ class GeneratedAnswer(str):
         return answer
 
 
+def _looks_structured(text: str) -> bool:
+    """识别模型的结构化输出，包括重复编码和被截断的。 / Spots structured output, also re-encoded or cut off."""
+    text = "".join(char for char in unicodedata.normalize("NFKC", text) if unicodedata.category(char) != "Cf")
+    text = _ESCAPED_CODE.sub(lambda match: chr(int(match.group(1), 16)), text)
+    return _STRUCTURED.search(_ESCAPED_SPACE.sub(" ", text).translate(_QUOTES)) is not None
+
+
+def _is_visible(text: str) -> bool:
+    """排除只有空白或零宽字符的文字。 / Rejects text made only of spaces, controls or zero-width characters."""
+    return any(unicodedata.category(char)[0] in "LNPS" and char not in _BLANK_CHARACTERS for char in text)
+
+
 def parse_generated_answer(raw: str) -> GeneratedAnswer:
     """解析模型输出；格式不对时安全降级，不展示原始结构。
 
     Reads the model's output. Plain prose stays usable without claims; broken structured
     output is replaced by a fixed message and never shown.
     """
-    text = raw.strip()
+    # A lone surrogate cannot be encoded as UTF-8 and would fail the whole request.
+    text = _SURROGATE.sub("", raw).strip().strip("\ufeff").strip()
     fenced = _FENCE.match(text)
     try:
         body = json.loads(fenced.group(1) if fenced else text)
     except (ValueError, RecursionError):
         body = None
     if not isinstance(body, (dict, list)):
-        return GeneratedAnswer(UNUSABLE_ANSWER_MESSAGE if _STRUCTURED.search(text) else text)
+        usable = _is_visible(text) and not _looks_structured(text)
+        return GeneratedAnswer(text if usable else UNUSABLE_ANSWER_MESSAGE)
 
     items = body.get("claims") if isinstance(body, dict) else None
     claims: list[DraftClaim] = []
     for item in items if isinstance(items, list) else []:
         claim_text = item.get("text") if isinstance(item, dict) else None
-        if not isinstance(claim_text, str) or not claim_text.strip() or _STRUCTURED.search(claim_text):
+        claim_text = _SURROGATE.sub("", claim_text).strip() if isinstance(claim_text, str) else ""
+        if not _is_visible(claim_text) or _looks_structured(claim_text):
             # Dropping one claim could silently change the meaning of the rest.
             return GeneratedAnswer(UNUSABLE_ANSWER_MESSAGE)
         numbers = item.get("evidence_numbers")
-        claims.append(DraftClaim(claim_text.strip(), tuple(numbers) if isinstance(numbers, list) else ()))
+        claims.append(DraftClaim(claim_text, tuple(numbers) if isinstance(numbers, list) else ()))
     if not claims:
         return GeneratedAnswer(UNUSABLE_ANSWER_MESSAGE)
     return GeneratedAnswer("\n".join(claim.text for claim in claims), claims)

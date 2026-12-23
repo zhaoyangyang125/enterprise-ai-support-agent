@@ -14,6 +14,39 @@ from app.services.claim_citations import (
 )
 
 
+PROSE = [
+    "残りは8日です。", "[重要] 上限は3000円です。", "8", "上限: 3000円", "{ID} は必須です。",
+    "```SELECT 1``` を実行します。", '設定ファイルの "text": に文言を書きます。', '["A"] を選択します。',
+    r"C:\new\text に保存します。", "“走行中は操作できません”と表示します。", "[1] 規程を参照します。",
+]
+_SHAPE = '{"claims": [{"text": "secret-shape", "evidence_numbers": [1]}]}'
+_TWICE = json.dumps(_SHAPE)
+# Structured output in forms that a claim's text can carry as well as a whole reply.
+STRUCTURED = {
+    "json": _SHAPE,
+    "twice": _TWICE,
+    "three times": json.dumps(_TWICE),
+    "twice, cut off": _TWICE[:-30],
+    "twice, no outer quotes": _TWICE[1:-1],
+    "twice, indented": json.dumps(json.dumps({"answer": "secret-shape"}, indent=2)),
+    "twice, other key": json.dumps('{"answer": "secret-shape"}'),
+    "twice, unicode escapes": r'"\u007b\u0022answer\u0022: \u0022secret-shape\u0022}"',
+    "after prose": "結果: " + _TWICE,
+    "after prose, other key": '回答: {"answer": "secret-shape"}',
+    "after prose, python": "回答: {'answer': 'secret-shape'}",
+    "after prose, capital keys": '回答 {"Claims": [{"Text": "secret-shape"}]}',
+    "after prose, cut off": '回答: {"secret-shape',
+    "after prose, fenced": '以下です。\n```json\n{"answer": "secret-shape"}\n```',
+    "bom": '\ufeff{"answer": "secret-shape"',
+    "zero-width inside": '{\u200b"answer": "secret-shape"',
+    "unquoted keys": "claims: [{text: secret-shape}]",
+    "curly quotes": "{“answer”: “secret-shape”}",
+    "full-width": "｛＂answer＂：＂secret-shape＂｝",
+    "tail only": 'secret-shape", "evidence_numbers": [1]}]}',
+    "list cut off": '["secret-shape',
+}
+
+
 def _raw(*claims: object) -> str:
     return json.dumps({"claims": list(claims)}, ensure_ascii=False)
 
@@ -32,7 +65,45 @@ def test_fenced_json_is_accepted() -> None:
     assert parse_generated_answer(raw).claims == (DraftClaim("8日です。", (1,)),)
 
 
-@pytest.mark.parametrize("text", ["残りは8日です。", "[重要] 上限は3000円です。", "8", "上限: 3000円"])
+@pytest.mark.parametrize("text", PROSE)
+def test_prose_that_mentions_braces_or_code_is_kept_in_claims(text: str) -> None:
+    answer = parse_generated_answer(_raw({"text": text, "evidence_numbers": [1]}))
+    assert answer == text and answer.claims == (DraftClaim(text, (1,)),)
+
+
+@pytest.mark.parametrize("shape", [s for n, s in STRUCTURED.items() if n != "json"],
+                         ids=[n for n in STRUCTURED if n != "json"])
+def test_structured_text_is_never_shown_as_a_reply(shape: str) -> None:
+    assert parse_generated_answer(shape) == UNUSABLE_ANSWER_MESSAGE
+
+
+@pytest.mark.parametrize("shape", STRUCTURED.values(), ids=STRUCTURED)
+def test_structured_text_is_never_shown_as_a_claim(shape: str) -> None:
+    answer = parse_generated_answer(_raw({"text": shape, "evidence_numbers": [1]}))
+    assert answer == UNUSABLE_ANSWER_MESSAGE and answer.claims == ()
+
+
+@pytest.mark.parametrize("text", [
+    "\u200b", "\ufeff", " \u3000\n", "\x00", "\ud83d", "\ufe0f", "\u034f", "\U000e0100",
+    "\u115f", "\u1160", "\u2800", "\u3164", "\uffa0",
+])
+def test_invisible_text_is_not_an_answer(text: str) -> None:
+    assert parse_generated_answer(text) == UNUSABLE_ANSWER_MESSAGE
+    answer = parse_generated_answer(json.dumps({"claims": [{"text": text, "evidence_numbers": [1]}]}))
+    assert answer == UNUSABLE_ANSWER_MESSAGE and answer.claims == ()
+
+
+def test_broken_unicode_does_not_fail_the_response() -> None:
+    answer = parse_generated_answer(r'{"claims": [{"text": "8日\ud83dです\ud83d\ude00", "evidence_numbers": [1]}]}')
+    assert answer == "8日です\U0001f600"
+    assert parse_generated_answer("8日\ud83dです").encode("utf-8").decode("utf-8") == "8日です"
+
+
+def test_byte_order_mark_does_not_hide_valid_json() -> None:
+    assert parse_generated_answer("\ufeff" + _SHAPE).claims == (DraftClaim("secret-shape", (1,)),)
+
+
+@pytest.mark.parametrize("text", PROSE)
 def test_plain_prose_stays_usable_without_claims(text: str) -> None:
     answer = parse_generated_answer(text)
     assert answer == text and answer.claims == ()
