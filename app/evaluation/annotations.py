@@ -9,21 +9,35 @@ import hashlib
 import json
 import re
 import unicodedata
+import warnings
 from collections import Counter
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
 import pymupdf
 from openpyxl import load_workbook
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, StringConstraints, ValidationError
+from openpyxl.utils.cell import coordinate_to_tuple
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StrictInt, StringConstraints, ValidationError
 
 MINIMUM_QUOTE_LENGTH = 8
 _UNREADABLE = object()  # already reported; distinct from a line that says null
 
-Text = Annotated[str, StringConstraints(strict=True, strip_whitespace=True, min_length=1)]
+EXCEL_ROWS, EXCEL_COLUMNS = 1_048_576, 16_384
+# 归类为文字或符号、实际显示为空白的字符。 / Classified as letters or symbols, but displayed as blanks.
+_BLANK_CHARACTERS = frozenset("\u115f\u1160\u2800\u3164\uffa0")
+
+
+def _visible(value: str) -> str:
+    if not any(unicodedata.category(char)[0] in "LNPS" and char not in _BLANK_CHARACTERS for char in value):
+        raise ValueError("no visible character")
+    return value
+
+
+Text = Annotated[str, StringConstraints(strict=True, strip_whitespace=True, min_length=1), AfterValidator(_visible)]
 Identifier = Annotated[str, StringConstraints(strict=True, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,59}$")]
 Sha256 = Annotated[str, StringConstraints(strict=True, pattern=r"^[0-9a-f]{64}$")]
 
@@ -158,10 +172,10 @@ def normalize(text: str) -> str:
 
 
 def content_sha256(header: Header, item: Annotation) -> str:
-    """复核所确认的内容，含语料身份；改动任何一项都使复核失效。
-    What a review approved, including the corpus identity; changing any of it voids the review."""
+    """复核所确认的内容和结论，含语料身份；改动任何一项都使复核失效。
+    What was reviewed and decided, including the corpus identity; changing any of it voids the review."""
 
-    content = [header.model_dump(), item.model_dump(exclude={"review"})]
+    content = [header.model_dump(), item.model_dump(exclude={"review": {"content_sha256"}})]
     return hashlib.sha256(json.dumps(content, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
 
 
@@ -296,11 +310,13 @@ def _check_review(header: Header, item: Annotation, report: Report) -> None:
     for name in ("reviewer", "reviewed_on", "content_sha256"):
         if getattr(review, name) is None:
             add(name, "is required once reviewed")
-    if review.reviewer is not None and normalize(review.reviewer) == normalize(item.annotator):
+    if review.reviewer is not None and normalize(review.reviewer).casefold() == normalize(item.annotator).casefold():
         add("reviewer", "must not be the annotator")
     if review.reviewed_on is not None:
         try:
-            date.fromisoformat(review.reviewed_on)
+            # 留一天余量，抵消时区差。 / One day of slack absorbs time zones.
+            if date.fromisoformat(review.reviewed_on) > date.today() + timedelta(days=1):
+                add("reviewed_on", "is in the future")
         except ValueError:
             add("reviewed_on", "is not a valid date")
     if review.content_sha256 is not None and review.content_sha256 != content_sha256(header, item):
@@ -346,11 +362,29 @@ def _check_sources(header: Header, report: Report, directory: Path, question_set
             continue
         check = _check_pdf if path.suffix == ".pdf" else _check_workbook
         try:
-            for item, index, name, reason in check(path, by_document.get(document.document_id, [])):
-                report.issues.append(Issue(item.id, f"evidence.{index}.{name}", reason))
+            with _silent_libraries():
+                for item, index, name, reason in check(path, by_document.get(document.document_id, [])):
+                    report.issues.append(Issue(item.id, f"evidence.{index}.{name}", reason))
         except Exception:
             # 解析库的错误信息可能带出原文，只报告文件。 / Library messages may quote the source, so only name the file.
             report.issues.append(Issue(where, "file_name", "cannot be parsed"))
+
+
+@contextmanager
+def _silent_libraries() -> Iterator[None]:
+    """MuPDF 和 openpyxl 会自行打印带原文的提示，读取期间关闭。
+    MuPDF and openpyxl print messages that quote the source, so silence them while reading."""
+
+    errors, notices = pymupdf.TOOLS.mupdf_display_errors(), pymupdf.TOOLS.mupdf_display_warnings()
+    pymupdf.TOOLS.mupdf_display_errors(False)
+    pymupdf.TOOLS.mupdf_display_warnings(False)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            yield
+    finally:
+        pymupdf.TOOLS.mupdf_display_errors(errors)
+        pymupdf.TOOLS.mupdf_display_warnings(notices)
 
 
 _Located = Iterable[tuple[Annotation, int, Evidence]]
@@ -376,16 +410,20 @@ def _check_pdf(path: Path, located: _Located) -> _Found:
 def _check_workbook(path: Path, located: _Located) -> _Found:
     workbook = load_workbook(path, data_only=True)
     try:
+        worksheets = {sheet.title for sheet in workbook.worksheets}  # without chart sheets, which have no cells
         for item, index, evidence in located:
             if evidence.page is not None or evidence.sheet is None or evidence.cell is None:
                 yield item, index, "cell", "and sheet are the only location an Excel source takes"
-            elif evidence.sheet not in workbook.sheetnames:
+                continue
+            row, column = coordinate_to_tuple(evidence.cell)
+            if evidence.sheet not in worksheets:
                 yield item, index, "sheet", "does not exist"
+            elif row > EXCEL_ROWS or column > EXCEL_COLUMNS:
+                yield item, index, "cell", "does not exist"
             elif evidence.kind == "image":
                 anchors = {(image.anchor._from.row + 1, image.anchor._from.col + 1)
                            for image in workbook[evidence.sheet]._images if hasattr(image.anchor, "_from")}
-                cell = workbook[evidence.sheet][evidence.cell]
-                if (cell.row, cell.column) not in anchors:
+                if (row, column) not in anchors:
                     yield item, index, "kind", "says image, but none starts at the cell"
             else:
                 value = workbook[evidence.sheet][evidence.cell].value

@@ -2,13 +2,17 @@
 
 import hashlib
 import json
+import subprocess
+import sys
 from collections.abc import Callable
 from copy import deepcopy
+from datetime import date, timedelta
 from pathlib import Path
 
 import pymupdf
 import pytest
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
+from openpyxl.chart import BarChart, Reference
 from openpyxl.drawing.image import Image as ExcelImage
 from PIL import Image
 
@@ -35,6 +39,9 @@ def corpus(tmp_path: Path) -> Path:
     sheet.title = "Spec"
     sheet["A1"], sheet["B1"], sheet["A2"] = "Pump limit", 180, "The pump restarts after ten seconds"
     sheet.add_image(ExcelImage(picture), "C3")
+    chart = BarChart()
+    chart.add_data(Reference(sheet, min_col=2, min_row=1))
+    workbook.create_chartsheet("Chart").add_chart(chart)
     workbook.save(directory / "spec.xlsx")
     workbook.close()
     return directory
@@ -134,11 +141,19 @@ PDF, CELL = (1, "evidence", 0), (1, "evidence", 1)
     (put(*PDF, "quote", "The pump stops when the tank is full."), "Q1: evidence.0.quote: was not found on the page"),
     (put(*PDF, "quote", "pump"), "Q1: evidence.0.quote: is too short"),
     (put(*PDF, "quote", "  "), "Q1: evidence.0.quote: is invalid"),
+    # 看不见的字符不能充当内容。 / Invisible characters are not content.
+    (put(*CELL, "quote", "\u001c"), "Q1: evidence.1.quote: is invalid"),
+    (put(1, "reference_answer", "\u200b\u2060"), "Q1: reference_answer: is invalid"),
+    (put(1, "facts", 0, "text", "\u3164"), "Q1: facts.0.text: is invalid"),
+    (put(2, "refusal", "reason", "\ufeff"), "Q2: refusal.reason: is invalid"),
     (put(*PDF, "kind", "image"), "Q1: evidence.0.kind: says image, but the page has none"),
     (put(*PDF, "version_id", "MANUAL-V2"), "Q1: evidence.0.version_id: is not the annotated version"),
     (put(*PDF, "document_id", "OTHER"), "Q1: evidence.0.document_id: is not listed"),
     (put(*CELL, "cell", "A1"), "Q1: evidence.1.quote: was not found in the cell"),
     (put(*CELL, "cell", "Z99"), "Q1: evidence.1.quote: was not found in the cell"),
+    (put(*CELL, "cell", "A1048577"), "Q1: evidence.1.cell: does not exist"),
+    (put(*CELL, "cell", "XFE1"), "Q1: evidence.1.cell: does not exist"),
+    (put(*CELL, "sheet", "Chart"), "Q1: evidence.1.sheet: does not exist"),
     (put(*CELL, "cell", "A1:B2"), "Q1: evidence.1.cell: is invalid"),
     (put(*CELL, "sheet", "Other"), "Q1: evidence.1.sheet: does not exist"),
     (put(*CELL, "page", 1), "Q1: evidence.1.cell: and sheet are the only location"),
@@ -198,6 +213,44 @@ def test_empty_file_is_an_error(check):
     assert code == 1 and "is empty" in output
 
 
+def test_one_bad_location_does_not_hide_another(check, records):
+    records[1]["evidence"][1]["cell"] = "A9999999"
+    records[1]["evidence"].append({**records[1]["evidence"][1], "cell": "A2", "quote": "The pump never restarts"})
+    code, output = check(records)
+    assert code == 1
+    assert "Q1: evidence.1.cell: does not exist" in output
+    assert "Q1: evidence.4.quote: was not found in the cell" in output
+
+
+def test_reading_libraries_do_not_print_source_content(tmp_path, records, corpus):
+    """读取库会自行打印无法识别的 PDF 内容和越界的日期值，用子进程捕获全部输出。
+    The libraries print unknown PDF keywords and out-of-range dates themselves, so capture a whole process."""
+
+    pdf = pymupdf.open(corpus / "manual.pdf")
+    page = pdf[0]
+    pdf.update_stream(page.get_contents()[0], page.read_contents() + b"\nBT SENTINELKEYWORD ET\n")
+    pdf.save(corpus / "changed.pdf")
+    pdf.close()
+    (corpus / "changed.pdf").replace(corpus / "manual.pdf")
+    workbook = load_workbook(corpus / "spec.xlsx")
+    workbook["Spec"]["D9"] = 987654321012
+    workbook["Spec"]["D9"].number_format = "yyyy-mm-dd"
+    workbook.save(corpus / "spec.xlsx")
+    workbook.close()
+    for document in records[0]["documents"]:
+        document["sha256"] = hashlib.sha256((corpus / document["file_name"]).read_bytes()).hexdigest()
+    annotations, questions = tmp_path / "a.jsonl", tmp_path / "q.csv"
+    annotations.write_text("".join(json.dumps(item) + "\n" for item in records), encoding="utf-8")
+    questions.write_text(
+        "id,question,should_answer\nQ1,When does the pump stop?,yes\nQ2,What does lunch cost?,no\n", encoding="utf-8")
+    result = subprocess.run(
+        [sys.executable, "-m", "scripts.validate_annotations", str(annotations),
+         "--questions", str(questions), "--corpus", str(corpus)], capture_output=True, text=True, timeout=60)
+    output = result.stdout + result.stderr
+    assert "SENTINELKEYWORD" not in output and "987654321012" not in output
+    assert result.returncode == 0 and result.stderr == "" and "quotes_checked=2" in result.stdout
+
+
 def test_corrupt_document_is_reported_by_id_only(check, records, corpus):
     (corpus / "manual.pdf").write_bytes(b"SENTINEL-ANSWER")
     records[0]["documents"][0]["sha256"] = hashlib.sha256(b"SENTINEL-ANSWER").hexdigest()
@@ -205,10 +258,11 @@ def test_corrupt_document_is_reported_by_id_only(check, records, corpus):
     assert code == 1 and "document 1: file_name: cannot be parsed" in output
 
 
-def approve(records: list[dict], reviewer: str = "owner", reviewed_on: str = "2027-01-05") -> None:
-    digest = content_sha256(Header.model_validate(records[0]), Annotation.model_validate(records[1]))
-    records[1]["review"] = {"status": "approved", "reviewer": reviewer, "reviewed_on": reviewed_on,
-                            "content_sha256": digest}
+def approve(records: list[dict], reviewer: str = "owner", reviewed_on: str = "2026-12-01",
+            status: str = "approved") -> None:
+    records[1]["review"] = {"status": status, "reviewer": reviewer, "reviewed_on": reviewed_on}
+    records[1]["review"]["content_sha256"] = content_sha256(
+        Header.model_validate(records[0]), Annotation.model_validate(records[1]))
 
 
 def test_approval_holds_only_for_the_reviewed_content(check, records):
@@ -224,11 +278,25 @@ def test_approval_holds_only_for_the_reviewed_content(check, records):
 
 
 def test_reviewer_must_be_someone_else_with_a_real_date(check, records):
-    approve(records, reviewer="Drafter".lower(), reviewed_on="2027-02-30")
+    approve(records, reviewer="DRAFTER", reviewed_on="2026-02-30")
     code, output = check(records)
     assert code == 1
     assert "Q1: review.reviewer: must not be the annotator" in output
     assert "Q1: review.reviewed_on: is not a valid date" in output
+    # 允许一天时差：日本的今天可能是 CI 所在时区的明天。 / One day of slack for time zones.
+    for days, expected in ((1, 0), (2, 1)):
+        approve(records, reviewed_on=(date.today() + timedelta(days=days)).isoformat())
+        code, output = check(records)
+        assert code == expected
+        assert ("Q1: review.reviewed_on: is in the future" in output) == bool(expected)
+
+
+def test_changing_the_decision_voids_the_review(check, records):
+    approve(records, status="changes_requested")
+    assert check(records)[0] == 0
+    records[1]["review"]["status"] = "approved"
+    code, output = check(records)
+    assert code == 1 and "Q1: review.content_sha256: does not match the content" in output
 
 
 def test_normalization_absorbs_only_width_and_whitespace():
