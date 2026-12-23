@@ -6,6 +6,7 @@ import pytest
 from app.auth.context import CurrentUser
 from app.dependencies import build_answer_generator, build_embedding_provider
 from app.schemas.rag import RetrievedChunk
+from app.services.claim_citations import CLAIM_SCHEMA, UNUSABLE_ANSWER_MESSAGE, DraftClaim
 from app.services.gemini_rag_providers import GeminiAnswerGenerator, GeminiEmbeddingProvider
 from app.services.rag_provider_errors import RagProviderError
 from app.services.rag_service import RagService
@@ -190,3 +191,30 @@ def test_real_mode_requires_key_and_never_silently_falls_back(monkeypatch) -> No
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     with pytest.raises(ValueError, match="GEMINI_API_KEY"):
         build_embedding_provider()
+
+
+def test_answer_requests_json_and_carries_proposed_claims() -> None:
+    sent: list[dict] = []
+    output = json.dumps({"claims": [{"text": "残りは8日です。", "evidence_numbers": [1],
+                                     "source_name": "forged.pdf"}]}, ensure_ascii=False)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        return httpx.Response(200, json={"candidates": [{
+            "finishReason": "STOP", "content": {"parts": [{"text": output[:9]}, {"text": output[9:]}]}
+        }]})
+
+    generator = GeminiAnswerGenerator("secret", "model", transport=httpx.MockTransport(respond))
+    answer = generator.generate("休暇は何日残っていますか？", [_evidence()])
+    assert answer == "残りは8日です。"
+    assert answer.claims == (DraftClaim("残りは8日です。", (1,)),)
+    config = sent[0]["generationConfig"]
+    assert config["responseMimeType"] == "application/json"
+    assert config["responseJsonSchema"] == CLAIM_SCHEMA
+
+
+def test_malformed_structured_answer_is_not_exposed() -> None:
+    generator = GeminiAnswerGenerator("secret", "model", transport=httpx.MockTransport(
+        lambda request: httpx.Response(200, json={"candidates": [{
+            "finishReason": "STOP", "content": {"parts": [{"text": '{"claims": [{"text": "x"'}]}}]})))
+    assert generator.generate("question", [_evidence()]) == UNUSABLE_ANSWER_MESSAGE

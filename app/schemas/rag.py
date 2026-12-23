@@ -1,3 +1,5 @@
+from typing import Literal
+
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.schemas.document import (
@@ -85,9 +87,24 @@ class SourceCitation(BaseModel):
     rows: str | None = None
 
 
+class AnswerClaim(BaseModel):
+    """定义一条结论及其来源编号。 / Defines one claim and the sources it cites.
+
+    ``source_indices`` are 1-based positions in the ``sources`` of the same response. ``linked`` only
+    means that the reference is valid, not that the source has been judged to support the claim.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    text: str
+    source_indices: list[int] = Field(default_factory=list)
+    citation_status: Literal["linked", "unlinked"]
+
+
 class RagAnswerResponse(BaseModel):
     """定义有证据回答或无证据拒答的统一结果。 / Defines the unified result for evidence-backed answers or no-evidence refusals."""
 
     answer: str
     evidence_found: bool
     sources: list[SourceCitation]
+    claims: list[AnswerClaim] = Field(default_factory=list)

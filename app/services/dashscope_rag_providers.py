@@ -7,6 +7,7 @@ import time
 import httpx
 
 from app.schemas.rag import RetrievedChunk
+from app.services.claim_citations import CLAIM_INSTRUCTIONS, parse_generated_answer
 from app.services.rag_provider_errors import RagProviderError
 from app.tracing import model_call
 
@@ -230,7 +231,8 @@ class QwenAnswerGenerator:
             "Do not add company rules, numbers, or facts absent from the evidence. "
             "If evidence is insufficient, state that clearly. Follow the user's Chinese "
             "or Japanese language. Do not output citations or source identifiers because "
-            "the server creates citations from trusted metadata."
+            "the server creates citations from trusted metadata. "
+            + CLAIM_INSTRUCTIONS
         )
         user_prompt = f"Question:\n{query}\n\n" + "\n\n".join(evidence_parts)
         body = self._client.post(
@@ -243,6 +245,8 @@ class QwenAnswerGenerator:
                 ],
                 "temperature": 0,
                 "max_tokens": 1024,
+                # Requires the word JSON in the messages; CLAIM_INSTRUCTIONS contains it.
+                "response_format": {"type": "json_object"},
                 "stream": False,
             },
         )
@@ -261,7 +265,7 @@ class QwenAnswerGenerator:
         answer = message["content"].strip()
         if not answer:
             raise RagProviderError("rag_answer_empty")
-        return answer
+        return parse_generated_answer(answer)
 
 
 class DashScopeReranker:
