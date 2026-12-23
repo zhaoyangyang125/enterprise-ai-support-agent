@@ -1,6 +1,7 @@
 """Claims are bound to evidence by the server; the model only proposes evidence numbers."""
 
 import json
+import time
 
 import pytest
 
@@ -18,6 +19,7 @@ PROSE = [
     "残りは8日です。", "[重要] 上限は3000円です。", "8", "上限: 3000円", "{ID} は必須です。",
     "```SELECT 1``` を実行します。", '設定ファイルの "text": に文言を書きます。', '["A"] を選択します。',
     r"C:\new\text に保存します。", "“走行中は操作できません”と表示します。", "[1] 規程を参照します。",
+    "[[重要]] 上限は3000円です。", "[{ID}] は必須です。", '"走行中" と表示します。',
 ]
 _SHAPE = '{"claims": [{"text": "secret-shape", "evidence_numbers": [1]}]}'
 _TWICE = json.dumps(_SHAPE)
@@ -38,12 +40,18 @@ STRUCTURED = {
     "after prose, cut off": '回答: {"secret-shape',
     "after prose, fenced": '以下です。\n```json\n{"answer": "secret-shape"}\n```',
     "bom": '\ufeff{"answer": "secret-shape"',
+    "control character inside": '回答: {\x01"answer": "secret-shape"',
+    "combining character inside": '回答: {\u034f"answer": "secret-shape"',
     "zero-width inside": '{\u200b"answer": "secret-shape"',
     "unquoted keys": "claims: [{text: secret-shape}]",
     "curly quotes": "{“answer”: “secret-shape”}",
     "full-width": "｛＂answer＂：＂secret-shape＂｝",
     "tail only": 'secret-shape", "evidence_numbers": [1]}]}',
     "list cut off": '["secret-shape',
+    "cut off after a key": "{'claims'",
+    "cut off after a brace": "結果: {",
+    "cut off after a bare key": "結果: {claims",
+    "escaped prose without quotes": r"\u6b8b\u308a\u306f8\u65e5",
 }
 
 
@@ -97,6 +105,35 @@ def test_broken_unicode_does_not_fail_the_response() -> None:
     answer = parse_generated_answer(r'{"claims": [{"text": "8日\ud83dです\ud83d\ude00", "evidence_numbers": [1]}]}')
     assert answer == "8日です\U0001f600"
     assert parse_generated_answer("8日\ud83dです").encode("utf-8").decode("utf-8") == "8日です"
+
+
+def test_prose_encoded_twice_is_decoded() -> None:
+    encoded = json.dumps("残りは8日です。")
+    assert parse_generated_answer(encoded) == "残りは8日です。"
+    assert parse_generated_answer(_raw({"text": encoded, "evidence_numbers": [1]})).claims == (
+        DraftClaim("残りは8日です。", (1,)),)
+
+
+@pytest.mark.parametrize("raw", ["null", "true", "false", "```json\nnull\n```"])
+def test_bare_json_literals_are_not_an_answer(raw: str) -> None:
+    assert parse_generated_answer(raw) == UNUSABLE_ANSWER_MESSAGE
+
+
+LONG = 20_000
+
+
+@pytest.mark.parametrize("raw", [
+    "```" + " " * LONG + "{", "```json" + "\n" * LONG + '{"a": 1} x', "```" + "a" * LONG, "`" * LONG,
+    " " * LONG + "x" + " " * LONG + "y", "\\" * LONG, "\\" * LONG + "x", "\\n" * LONG, '"' * LONG, "'\"" * LONG,
+    '"' * LONG + "x", "{" * LONG, "{ " * LONG, '{"' * LONG, "{'\"" * LONG, "[" * LONG + "x", "[ " * LONG + "x",
+    '["' * LONG, "claims" * LONG, "claims : " * LONG, "\u200b" * LONG + "x", "a" + "\u0301\u0316" * LONG,
+], ids=range(22))
+def test_long_replies_are_checked_quickly(raw: str) -> None:
+    """正则执行时会停住整个进程，因此不能随长度急剧变慢。 / A slow pattern would freeze the whole server."""
+    start = time.perf_counter()
+    parse_generated_answer(raw)
+    parse_generated_answer(json.dumps({"claims": [{"text": raw, "evidence_numbers": [1]}]}))
+    assert time.perf_counter() - start < 1
 
 
 def test_byte_order_mark_does_not_hide_valid_json() -> None:

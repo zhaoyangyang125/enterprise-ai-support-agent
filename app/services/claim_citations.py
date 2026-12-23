@@ -44,25 +44,28 @@ CLAIM_SCHEMA: dict[str, object] = {
     "required": ["claims"],
 }
 
-_FENCE = re.compile(r"\A```[a-zA-Z]*\s*(.*?)\s*```\Z", re.DOTALL)
 # Fillers classified as letters or symbols despite rendering as blanks.
 _BLANK_CHARACTERS = frozenset("\u115f\u1160\u2800\u3164\uffa0")
 _SURROGATE = re.compile("[\ud800-\udfff]")
-_ESCAPED_SPACE = re.compile(r"\\+[nrt]")
-_ESCAPED_CODE = re.compile(r"\\+u00(22|27|5b|7b)", re.IGNORECASE)
+_ESCAPED_SPACE = re.compile(r"(?<!\\)\\+[nrt]")
+_ESCAPED_CODE = re.compile(r"(?<!\\)\\+u00(22|27|5b|7b)", re.IGNORECASE)
+_ESCAPED_TEXT = re.compile(r"\\u[0-9a-f]{4}", re.IGNORECASE)
+_FENCE_START = re.compile(r"```\w*")
 _QUOTES = str.maketrans({"\\": None, "“": '"', "”": '"', "‘": "'", "’": "'"})
-# Matched after undoing escapes. Mentioning {ID}, ["A"] or a code fence in prose is not structured output.
+# Both run on model output while holding the GIL, so no pattern may backtrack over a long run.
+# They expect escapes undone and whitespace collapsed to single spaces. Mentioning {ID}, ["A"],
+# [[note]] or a code fence in prose is not structured output.
 _STRUCTURED = re.compile(
     r"""
-      \{ \s* (?P<q>["']) [^"'\n]* (?P=q) \s* :                      # {"any key":
-    | \{ \s* ["'] [^"'\n]* \Z                                       # {"cut off
-    | \{ \s* (?:claims|text|evidence_numbers|answer) \s* :         # {text: ...
-    | ["']? claims ["']? \s* : \s* \[
+      \{ [ ]? (?: (?P<q>["']) [^"']* (?: (?P=q) [ ]? (?: : | \Z) | \Z )    # {"any key": or {"cut off
+                | (?:claims|text|evidence_numbers|answer) [ ]? (?: : | \Z)  # {text: ...
+                | \Z )
+    | claims ["']? [ ]? : [ ]? \[
     | evidence_numbers
-    | \A [\s"']* (?:```\w*\s*)? ["']* (?:\{\s*\Z | \[\s*(?:\Z | [\[{] | ["'][^\]]*\Z))
     """,
     re.IGNORECASE | re.VERBOSE,
 )
+_CUT_OFF_LIST = re.compile(r"""\[[\[ ]*(?:\Z|["'][^\]]*\Z)""")
 
 
 @dataclass(frozen=True)
@@ -88,11 +91,38 @@ class GeneratedAnswer(str):
         return answer
 
 
+def _strip_fence(text: str) -> str:
+    """去掉包住整段回答的代码块标记。 / Removes a code fence that wraps the whole reply."""
+    opening = _FENCE_START.match(text)
+    if opening is None or not text.endswith("```") or len(text) < opening.end() + 3:
+        return text
+    return text[opening.end():-3].strip()
+
+
 def _looks_structured(text: str) -> bool:
     """识别模型的结构化输出，包括重复编码和被截断的。 / Spots structured output, also re-encoded or cut off."""
-    text = "".join(char for char in unicodedata.normalize("NFKC", text) if unicodedata.category(char) != "Cf")
+    # Marks go first: normalizing a long run of them takes quadratic time.
+    text = "".join(char for char in text if char.isspace() or unicodedata.category(char)[0] not in "CM")
+    text = unicodedata.normalize("NFKC", text)
     text = _ESCAPED_CODE.sub(lambda match: chr(int(match.group(1), 16)), text)
-    return _STRUCTURED.search(_ESCAPED_SPACE.sub(" ", text).translate(_QUOTES)) is not None
+    text = " ".join(_ESCAPED_SPACE.sub(" ", text).translate(_QUOTES).split())
+    head = _FENCE_START.sub("", text.lstrip(" \"'"), count=1).lstrip(" \"'")
+    return _STRUCTURED.search(text) is not None or _CUT_OFF_LIST.match(head) is not None
+
+
+def _readable(text: str) -> str | None:
+    """返回可以展示的文字；不能展示时返回 None。 / Returns text fit to show, or None."""
+    text = _SURROGATE.sub("", text).strip()
+    if "\\" in text and text.startswith('"'):
+        try:
+            decoded = json.loads(text)  # Prose that the model encoded once too often.
+        except (ValueError, RecursionError):
+            decoded = None
+        if isinstance(decoded, str):
+            text = _SURROGATE.sub("", decoded).strip()
+    if not _is_visible(text) or _ESCAPED_TEXT.search(text) or _looks_structured(text):
+        return None
+    return text
 
 
 def _is_visible(text: str) -> bool:
@@ -108,21 +138,19 @@ def parse_generated_answer(raw: str) -> GeneratedAnswer:
     """
     # A lone surrogate cannot be encoded as UTF-8 and would fail the whole request.
     text = _SURROGATE.sub("", raw).strip().strip("\ufeff").strip()
-    fenced = _FENCE.match(text)
     try:
-        body = json.loads(fenced.group(1) if fenced else text)
+        body = json.loads(_strip_fence(text))
     except (ValueError, RecursionError):
-        body = None
-    if not isinstance(body, (dict, list)):
-        usable = _is_visible(text) and not _looks_structured(text)
-        return GeneratedAnswer(text if usable else UNUSABLE_ANSWER_MESSAGE)
+        body = text
+    if isinstance(body, (str, int, float)) and not isinstance(body, bool):
+        return GeneratedAnswer(_readable(text) or UNUSABLE_ANSWER_MESSAGE)
 
     items = body.get("claims") if isinstance(body, dict) else None
     claims: list[DraftClaim] = []
     for item in items if isinstance(items, list) else []:
         claim_text = item.get("text") if isinstance(item, dict) else None
-        claim_text = _SURROGATE.sub("", claim_text).strip() if isinstance(claim_text, str) else ""
-        if not _is_visible(claim_text) or _looks_structured(claim_text):
+        claim_text = _readable(claim_text) if isinstance(claim_text, str) else None
+        if claim_text is None:
             # Dropping one claim could silently change the meaning of the rest.
             return GeneratedAnswer(UNUSABLE_ANSWER_MESSAGE)
         numbers = item.get("evidence_numbers")
