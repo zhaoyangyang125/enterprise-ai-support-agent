@@ -3,7 +3,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from app.schemas.leave_balance import LeaveBalanceResponse
-from app.schemas.rag import RetrievalFilter, SourceCitation
+from app.schemas.rag import AnswerClaim, RetrievalFilter, SourceCitation
 
 
 class ChatRequest(BaseModel):
@@ -20,4 +20,5 @@ class ChatResponse(BaseModel):
     answer: str
     evidence_found: bool | None = None
     sources: list[SourceCitation] = Field(default_factory=list)
+    claims: list[AnswerClaim] = Field(default_factory=list)
     leave_balance: LeaveBalanceResponse | None = None

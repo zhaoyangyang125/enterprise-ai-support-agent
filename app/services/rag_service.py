@@ -11,6 +11,7 @@ from app.schemas.rag import (
     SourceCitation,
 )
 from app.services.authorization_service import AuthorizationService
+from app.services.claim_citations import bind_claims
 from app.services.context_expander import ContextExpander
 from app.tracing import stage
 
@@ -126,10 +127,12 @@ class RagService:
         with stage("generation"):
             answer = self._answer_generator.generate(query, evidence)
 
+        sources = self._build_citations(evidence)
         return RagAnswerResponse(
-            answer=answer,
+            answer=str(answer),
             evidence_found=True,
-            sources=self._build_citations(evidence),
+            sources=sources,
+            claims=bind_claims(answer, self._source_indices(evidence, sources)),
         )
 
     @staticmethod
@@ -233,45 +236,60 @@ class RagService:
     def _build_citations(evidence: list[RetrievedChunk]) -> list[SourceCitation]:
         """仅从 Chunk metadata 创建去重后的来源引用。 / Builds deduplicated citations only from chunk metadata."""
 
-        citations: list[SourceCitation] = []
-        seen: set[tuple[object, ...]] = set()
+        citations: dict[tuple[object, ...], SourceCitation] = {}
         for chunk in evidence:
-            citation = SourceCitation(
-                document_id=chunk.document_id,
-                document_version_id=chunk.document_version_id,
-                source_name=chunk.source_name,
-                location=RagService._build_location(chunk),
-                score=chunk.score,
-                content_type=chunk.content_type,
-                modality=chunk.modality,
-                extraction_method=chunk.extraction_method,
-                image_id=chunk.image_id,
-                image_url=RagService._build_image_url(chunk),
-                image_index=chunk.image_index,
-                mime_type=chunk.mime_type,
-                confidence=chunk.confidence,
-                page=chunk.page,
-                section=chunk.section,
-                revised_at=chunk.revised_at,
-                sheet=chunk.sheet,
-                cell_range=chunk.cell_range,
-                rows=chunk.rows,
-            )
-            key = (
-                citation.document_version_id,
-                citation.content_type,
-                citation.modality,
-                citation.image_id,
-                citation.page,
-                citation.section,
-                citation.sheet,
-                citation.cell_range,
-                citation.rows,
-            )
-            if key not in seen:
-                seen.add(key)
-                citations.append(citation)
-        return citations
+            citation = RagService._build_citation(chunk)
+            citations.setdefault(RagService._citation_key(citation), citation)
+        return list(citations.values())
+
+    @staticmethod
+    def _source_indices(evidence: list[RetrievedChunk], sources: list[SourceCitation]) -> list[int]:
+        """返回每条证据在 sources 中的编号（从 1 开始）。 / Returns the 1-based source number of each evidence chunk."""
+
+        numbers = {RagService._citation_key(source): index for index, source in enumerate(sources, start=1)}
+        return [numbers[RagService._citation_key(RagService._build_citation(chunk))] for chunk in evidence]
+
+    @staticmethod
+    def _citation_key(citation: SourceCitation) -> tuple[object, ...]:
+        """相同键的证据合并为一个来源。 / Evidence with the same key is shown as one source."""
+
+        return (
+            citation.document_version_id,
+            citation.content_type,
+            citation.modality,
+            citation.image_id,
+            citation.page,
+            citation.section,
+            citation.sheet,
+            citation.cell_range,
+            citation.rows,
+        )
+
+    @staticmethod
+    def _build_citation(chunk: RetrievedChunk) -> SourceCitation:
+        """仅从 Chunk metadata 创建一条来源引用。 / Builds one citation only from chunk metadata."""
+
+        return SourceCitation(
+            document_id=chunk.document_id,
+            document_version_id=chunk.document_version_id,
+            source_name=chunk.source_name,
+            location=RagService._build_location(chunk),
+            score=chunk.score,
+            content_type=chunk.content_type,
+            modality=chunk.modality,
+            extraction_method=chunk.extraction_method,
+            image_id=chunk.image_id,
+            image_url=RagService._build_image_url(chunk),
+            image_index=chunk.image_index,
+            mime_type=chunk.mime_type,
+            confidence=chunk.confidence,
+            page=chunk.page,
+            section=chunk.section,
+            revised_at=chunk.revised_at,
+            sheet=chunk.sheet,
+            cell_range=chunk.cell_range,
+            rows=chunk.rows,
+        )
 
     @staticmethod
     def _build_image_url(chunk: RetrievedChunk) -> str | None:

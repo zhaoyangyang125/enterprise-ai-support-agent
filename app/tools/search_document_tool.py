@@ -26,4 +26,5 @@ class SearchDocumentTool:
             answer=result.answer,
             evidence_found=result.evidence_found,
             sources=result.sources,
+            claims=result.claims,
         )

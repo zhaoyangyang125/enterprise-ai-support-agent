@@ -10,6 +10,7 @@ from app.dependencies import (
     get_rag_minimum_score,
 )
 from app.schemas.rag import RetrievedChunk
+from app.services.claim_citations import UNUSABLE_ANSWER_MESSAGE, DraftClaim
 from app.services.dashscope_rag_providers import (
     DashScopeEmbeddingProvider,
     QwenAnswerGenerator,
@@ -276,3 +277,31 @@ def test_reranker_rejects_malformed_responses(results) -> None:
     transport = httpx.MockTransport(lambda r: httpx.Response(200, json={"results": results}))
     with pytest.raises(RagProviderError):
         DashScopeReranker("secret", transport=transport).rerank("q", _rerank_chunks())
+
+
+# ---- Claims ----
+
+def _qwen_replying(content: str, sent: list[dict] | None = None) -> QwenAnswerGenerator:
+    def respond(request: httpx.Request) -> httpx.Response:
+        if sent is not None:
+            sent.append(json.loads(request.content))
+        return httpx.Response(200, json={"choices": [
+            {"finish_reason": "stop", "message": {"role": "assistant", "content": content}}]})
+    return QwenAnswerGenerator("secret", "qwen-plus", transport=httpx.MockTransport(respond))
+
+
+def test_qwen_requests_json_and_carries_proposed_claims() -> None:
+    sent: list[dict] = []
+    content = json.dumps({"claims": [{"text": "上限は3000円です。", "evidence_numbers": [1],
+                                      "source_name": "forged.pdf"}]}, ensure_ascii=False)
+    answer = _qwen_replying(content, sent).generate("上限は？", [_evidence()])
+    assert answer == "上限は3000円です。"
+    assert answer.claims == (DraftClaim("上限は3000円です。", (1,)),)
+    assert sent[0]["response_format"] == {"type": "json_object"}
+    # The provider rejects json_object requests whose messages never mention JSON.
+    assert "json" in sent[0]["messages"][0]["content"].lower()
+
+
+def test_qwen_malformed_structured_answer_is_not_exposed() -> None:
+    answer = _qwen_replying('{"claims": [{"text": "x"').generate("上限は？", [_evidence()])
+    assert answer == UNUSABLE_ANSWER_MESSAGE and answer.claims == ()

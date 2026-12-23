@@ -1,6 +1,7 @@
 from app.auth.context import CurrentUser
 from app.schemas.rag import RagAnswerResponse, RetrievedChunk, RetrievalFilter
-from app.services.rag_service import NO_EVIDENCE_MESSAGE, RagService
+from app.services.claim_citations import DraftClaim, GeneratedAnswer
+from app.services.rag_service import NO_EVIDENCE_MESSAGE, EvidenceOnlyAnswerGenerator, RagService
 
 
 class FakeAuthorizationService:
@@ -490,3 +491,55 @@ def test_image_evidence_citation_exposes_safe_metadata_without_url_yet() -> None
         "/api/documents/HMI-MANUAL/versions/HMI-MANUAL-V1/assets/img_" + "a" * 64
     )
     assert citation.confidence == 0.91
+
+
+class ClaimingAnswerGenerator:
+    """返回带证据编号的结论。 / Returns claims that carry evidence numbers."""
+
+    def __init__(self, *claims: DraftClaim) -> None:
+        self.claims = claims
+        self.evidence: list[RetrievedChunk] = []
+
+    def generate(self, query: str, evidence: list[RetrievedChunk]) -> str:
+        self.evidence = evidence
+        return GeneratedAnswer("\n".join(claim.text for claim in self.claims), self.claims)
+
+
+def _answer_with(generator, chunks: list[RetrievedChunk], allowed=frozenset({"TRAVEL_POLICY-V2"})):
+    service = RagService(FakeAuthorizationService(allowed), FakeVectorRepository(chunks), generator)
+    return service.answer("宿泊費の上限は？", CurrentUser(user_id="U001"))
+
+
+def test_claims_cite_the_returned_sources() -> None:
+    """一条结论多个来源、多条共用来源、部分无法绑定。 / Many-to-many claims, some unlinked."""
+    first = make_chunk()
+    same_place = first.model_copy(update={"chunk_id": "CHUNK-002", "content": "続き"})
+    other_page = first.model_copy(update={"chunk_id": "CHUNK-003", "page": 7})
+    result = _answer_with(ClaimingAnswerGenerator(
+        DraftClaim("a", (3, 2)), DraftClaim("b", (1,)), DraftClaim("c", ()), DraftClaim("d", (4, 0, True)),
+    ), [first, same_place, other_page])
+
+    assert [source.page for source in result.sources] == [3, 7]
+    assert [(c.text, c.source_indices, c.citation_status) for c in result.claims] == [
+        ("a", [1, 2], "linked"), ("b", [1], "linked"), ("c", [], "unlinked"), ("d", [], "unlinked")]
+    assert type(result.answer) is str and result.answer == "a\nb\nc\nd"
+
+
+def test_claims_cannot_reach_unauthorized_or_rejected_evidence() -> None:
+    """编号只对应实际交给模型的证据。 / Numbers only cover evidence the model was given."""
+    unauthorized = make_chunk().model_copy(update={"document_version_id": "SECRET-V1", "source_name": "secret.pdf"})
+    weak = make_chunk(score=0.1).model_copy(update={"chunk_id": "WEAK", "page": 9})
+    generator = ClaimingAnswerGenerator(DraftClaim("a", (1, 2, 3)), DraftClaim("b", (2,)), DraftClaim("c", (3,)))
+    result = _answer_with(generator, [unauthorized, weak, make_chunk()])
+
+    assert [chunk.chunk_id for chunk in generator.evidence] == ["CHUNK-001"]
+    assert [claim.source_indices for claim in result.claims] == [[1], [], []]
+    assert [source.source_name for source in result.sources] == ["TravelPolicy_v2.pdf"]
+
+
+def test_offline_answer_and_refusal_have_no_claims() -> None:
+    """原文罗列不冒充模型结论；拒答也没有结论。 / Quoted evidence is not a generated claim."""
+    offline = _answer_with(EvidenceOnlyAnswerGenerator(), [make_chunk()])
+    assert offline.answer == make_chunk().content and offline.sources and offline.claims == []
+    refused = _answer_with(ClaimingAnswerGenerator(DraftClaim("a", (1,))), [make_chunk(score=0.1)])
+    assert not refused.evidence_found and refused.claims == [] and refused.sources == []
