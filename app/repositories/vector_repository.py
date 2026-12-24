@@ -415,6 +415,25 @@ class ChromaVectorRepository:
         ]
         return sorted(found, key=lambda c: c.chunk_index or 0)
 
+    def get_chunks(
+        self, chunk_ids: list[str], allowed_document_version_ids: frozenset[str]
+    ) -> list[IndexedChunk]:
+        """按 chunk_id 读取授权Chunk，顺序不保证。 / Reads authorized chunks by ID, in no particular order."""
+        if not chunk_ids or not allowed_document_version_ids:
+            return []
+        result = self._collection.get(
+            ids=chunk_ids,
+            where=self._build_where(allowed_document_version_ids, None),
+            include=["documents", "metadatas"],
+        )
+        return [
+            self._from_stored_values(chunk_id, content, metadata)
+            for chunk_id, content, metadata in zip(
+                result["ids"], result["documents"], result["metadatas"], strict=True
+            )
+            if content is not None and metadata is not None
+        ]
+
     def list_authorized_chunks(
         self,
         allowed_document_version_ids: frozenset[str],

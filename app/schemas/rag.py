@@ -85,6 +85,29 @@ class SourceCitation(BaseModel):
     sheet: str | None = None
     cell_range: str | None = None
     rows: str | None = None
+    citation_id: str | None = None
+
+
+class CitationDetail(BaseModel):
+    """定义重新授权后读取的来源和证据原文。 / Defines a source and its evidence text, read after authorizing again.
+
+    ``passages`` holds every chunk of this source that was given to the model, in that order.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    document_id: str
+    document_version_id: str
+    source_name: str
+    modality: DocumentModality = "text"
+    image_url: str | None = None
+    page: int | None = None
+    section: str | None = None
+    revised_at: str | None = None
+    sheet: str | None = None
+    cell_range: str | None = None
+    rows: str | None = None
+    passages: list[str]
 
 
 class AnswerClaim(BaseModel):

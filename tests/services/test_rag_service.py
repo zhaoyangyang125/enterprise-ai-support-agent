@@ -117,6 +117,7 @@ def test_answer_uses_authorized_versions_and_metadata_citation() -> None:
         "sheet": None,
         "cell_range": None,
         "rows": None,
+        "citation_id": None,
     }
     assert vector_repository.calls == [
         ("国内出差住宿费上限是多少？", frozenset({"TRAVEL_POLICY-V2"}), 5, None)

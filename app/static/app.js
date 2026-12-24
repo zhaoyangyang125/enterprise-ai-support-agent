@@ -128,11 +128,41 @@ function addMessage(role, text, options = {}) {
 
   article.append(
     createElement("div", "message-label", role === "user" ? "You" : "Assistant"),
-    createElement("p", "", text),
+    options.claims?.length ? claimList(options.claims, options.sources) : createElement("p", "", text),
   );
   chatFeed.append(article);
   chatFeed.scrollTop = chatFeed.scrollHeight;
   return article;
+}
+
+function citationButton(source, number, text) {
+  const button = createElement("button", "citation-button", text);
+  button.type = "button";
+  button.setAttribute("aria-label", `参照元 ${number} の原文を表示：${source.location || source.source_name}`);
+  button.setAttribute("aria-haspopup", "dialog");
+  button.addEventListener("click", () =>
+    citationSidebar.open(source.citation_id, number, button, authenticationHeaders));
+  return button;
+}
+
+// 結論ごとに、その結論が引用した参照元だけを示す。結論がない回答は通常の本文のまま表示する。
+function claimList(claims, sources) {
+  const list = createElement("ul", "claim-list");
+  for (const claim of claims) {
+    const item = createElement("li", "claim");
+    item.append(createElement("p", "", claim.text));
+    const references = createElement("div", "claim-references");
+    for (const number of claim.citation_status === "linked" ? claim.source_indices : []) {
+      const source = sources[number - 1];
+      if (source?.citation_id) references.append(citationButton(source, number, `[${number}]`));
+    }
+    if (references.children.length === 0) {
+      references.append(createElement("span", "claim-unlinked", "根拠を確認できません"));
+    }
+    item.append(references);
+    list.append(item);
+  }
+  return list;
 }
 
 function addSources(messageElement, sources) {
@@ -142,11 +172,11 @@ function addSources(messageElement, sources) {
     createElement("span", "evidence-note", `${sources.length} 件の出典`),
   );
   const list = createElement("div", "source-list");
-  for (const source of sources) {
+  for (const [index, source] of sources.entries()) {
     const card = createElement("article", "source-card");
     const line = createElement("div", "source-line");
     line.append(
-      createElement("strong", "", source.location || source.source_name),
+      createElement("strong", "", `[${index + 1}] ${source.location || source.source_name}`),
       createElement(
         "span",
         "source-score",
@@ -156,6 +186,7 @@ function addSources(messageElement, sources) {
     const detail = [source.content_type, source.section].filter(Boolean).join(" · ");
     card.append(line);
     if (detail) card.append(createElement("div", "source-meta", detail));
+    if (source.citation_id) card.append(citationButton(source, index + 1, "原文を表示"));
     const dispose = attachImageEvidence(card, source, authenticationHeaders);
     if (dispose) imageDisposers.push(dispose);
     list.append(card);
@@ -932,7 +963,7 @@ chatForm.addEventListener("submit", async (event) => {
     const result = await response.json();
     if (requestGeneration !== identityGeneration) return;
     loading.remove();
-    const answer = addMessage("assistant", result.answer);
+    const answer = addMessage("assistant", result.answer, result);
     addSources(answer, result.sources);
   } catch (error) {
     loading.remove();

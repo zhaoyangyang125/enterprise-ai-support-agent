@@ -255,7 +255,23 @@
       <span>すべてのサンプル資料は架空データです</span>
     </footer>
 
+    <dialog id="citation-panel" class="citation-panel" aria-labelledby="citation-title" lang="ja">
+      <div class="panel-header compact">
+        <div>
+          <p class="section-kicker">EVIDENCE</p>
+          <h2 id="citation-title" tabindex="-1">参照元</h2>
+        </div>
+        <button id="citation-close" class="icon-button" type="button">閉じる</button>
+      </div>
+      <div class="citation-body">
+        <p id="citation-status" class="citation-status" role="status"></p>
+        <button id="citation-retry" class="icon-button" type="button" hidden>再試行</button>
+        <div id="citation-content"></div>
+      </div>
+    </dialog>
+
     <script src="/static/image-evidence.js" defer></script>
+    <script src="/static/citation-sidebar.js" defer></script>
     <script src="/static/app.js" defer></script>
   </body>
 </html>
