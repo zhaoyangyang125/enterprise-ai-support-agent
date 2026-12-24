@@ -34,6 +34,7 @@ from app.services.dashscope_rag_providers import (
     DashScopeReranker,
     QwenAnswerGenerator,
 )
+from app.services.citation_service import CitationService
 from app.services.context_expander import ContextExpander
 from app.services.document_service import DocumentService
 from app.services.leave_service import LeaveService
@@ -245,6 +246,18 @@ def build_context_expander(repository: ChromaVectorRepository) -> ContextExpande
     return ContextExpander(repository, max_referenced_per_hit=references)
 
 
+def get_citation_service(
+    session: Annotated[Session, Depends(get_db_session)],
+    vector_repository: Annotated[ChromaVectorRepository, Depends(get_vector_repository)],
+) -> CitationService:
+    """组装每次打开都重新授权的引用服务。 / Builds the citation service, which authorizes every opening."""
+    return CitationService(
+        AuthorizationService(SqlAlchemyDocumentAccessRepository(session)),
+        SqlAlchemyDocumentRepository(session),
+        vector_repository,
+    )
+
+
 def get_rag_service(
     session: Annotated[Session, Depends(get_db_session)],
     vector_repository: Annotated[
@@ -252,6 +265,7 @@ def get_rag_service(
         Depends(get_retrieval_repository),
     ],
     chroma_repository: Annotated[ChromaVectorRepository, Depends(get_vector_repository)],
+    citation_service: Annotated[CitationService, Depends(get_citation_service)],
 ) -> RagService:
     """组装本地开发用的 Authorized RAG Service。 / Builds the Authorized RAG service for local development."""
 
@@ -265,6 +279,7 @@ def get_rag_service(
         minimum_score=get_rag_minimum_score(),
         minimum_keyword_match_ratio=get_rag_minimum_keyword_match_ratio(),
         context_expander=build_context_expander(chroma_repository),
+        citation_issuer=citation_service,
     )
 
 

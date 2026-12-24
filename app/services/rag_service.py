@@ -5,6 +5,7 @@ from urllib.parse import quote
 from app.auth.context import CurrentUser
 from app.repositories.vector_repository import VectorRepository
 from app.schemas.rag import (
+    IndexedChunk,
     RagAnswerResponse,
     RetrievedChunk,
     RetrievalFilter,
@@ -38,6 +39,15 @@ class EvidenceOnlyAnswerGenerator:
         return evidence[0].content
 
 
+class CitationIssuer(Protocol):
+    """定义为来源签发引用标识的接口。 / Issues an ID with which the user can open a source later."""
+
+    def issue(self, user: CurrentUser, evidence: list[RetrievedChunk]) -> str:
+        """为同一来源的证据签发标识。 / Issues an ID for the evidence of one source."""
+
+        ...
+
+
 class RagService:
     """协调检索前授权、证据判断、回答生成和来源引用。 / Coordinates pre-retrieval authorization, evidence checks, answer generation, and citations."""
 
@@ -51,6 +61,7 @@ class RagService:
         exact_keyword_match_ratio: float = 0.8,
         retrieval_limit: int = 5,
         context_expander: ContextExpander | None = None,
+        citation_issuer: CitationIssuer | None = None,
     ) -> None:
         """接收 RAG 流程依赖项和证据阈值。 / Receives RAG dependencies and the evidence threshold."""
 
@@ -74,6 +85,7 @@ class RagService:
         self._exact_keyword_match_ratio = exact_keyword_match_ratio
         self._retrieval_limit = retrieval_limit
         self._context_expander = context_expander
+        self._citation_issuer = citation_issuer
 
     def answer(
         self,
@@ -128,11 +140,21 @@ class RagService:
             answer = self._answer_generator.generate(query, evidence)
 
         sources = self._build_citations(evidence)
+        source_indices = self._source_indices(evidence, sources)
+        if self._citation_issuer is not None:
+            sources = [
+                source.model_copy(update={"citation_id": self._citation_issuer.issue(
+                    current_user,
+                    # One place can merge several chunks; opening it must show all of them.
+                    [chunk for chunk, index in zip(evidence, source_indices, strict=True) if index == number],
+                )})
+                for number, source in enumerate(sources, start=1)
+            ]
         return RagAnswerResponse(
             answer=str(answer),
             evidence_found=True,
             sources=sources,
-            claims=bind_claims(answer, self._source_indices(evidence, sources)),
+            claims=bind_claims(answer, source_indices),
         )
 
     @staticmethod
@@ -279,7 +301,7 @@ class RagService:
             modality=chunk.modality,
             extraction_method=chunk.extraction_method,
             image_id=chunk.image_id,
-            image_url=RagService._build_image_url(chunk),
+            image_url=RagService.build_image_url(chunk),
             image_index=chunk.image_index,
             mime_type=chunk.mime_type,
             confidence=chunk.confidence,
@@ -292,7 +314,7 @@ class RagService:
         )
 
     @staticmethod
-    def _build_image_url(chunk: RetrievedChunk) -> str | None:
+    def build_image_url(chunk: IndexedChunk) -> str | None:
         """仅用metadata生成同源链接，访问时再次鉴权。 / Builds a same-origin authorized URL."""
         if chunk.image_id is None:
             return None

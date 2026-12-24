@@ -13,6 +13,12 @@ class ChatRequest(BaseModel):
     retrieval_filter: RetrievalFilter | None = None
 
 
+class CitationRequest(BaseModel):
+    """定义打开引用来源的请求；标识由服务端签发。 / Defines a request to open a source by its server-issued ID."""
+
+    citation_id: str = Field(min_length=1, max_length=16_384)
+
+
 class ChatResponse(BaseModel):
     """定义 Agent 完成一次只读任务后的统一响应。 / Defines the unified response after the agent completes one read-only task."""
 

@@ -272,6 +272,8 @@ button:focus-visible {
 
 .message p {
   margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .message-label {
